@@ -22,12 +22,19 @@ public final class AmqpConstants {
     public static final String REPLY_FRAME_ERROR_NAME = "FRAME-ERROR";
 
     public static final int REPLY_SUCCESS = 200;
+    public static final int REPLY_CONTENT_TOO_LARGE = 311;
+    public static final int REPLY_NO_ROUTE = 312;
+    public static final int REPLY_NO_CONSUMERS = 313;
     public static final int REPLY_CONNECTION_FORCED = 320;
     public static final int REPLY_ACCESS_REFUSED = 403;
+    public static final int REPLY_NOT_FOUND = 404;
+    public static final int REPLY_RESOURCE_LOCKED = 405;
+    public static final int REPLY_PRECONDITION_FAILED = 406;
     public static final int REPLY_SYNTAX_ERROR = 502;
     public static final int REPLY_COMMAND_INVALID = 503;
     public static final int REPLY_CHANNEL_ERROR = 504;
     public static final int REPLY_UNEXPECTED_FRAME = 505;
+    public static final int REPLY_RESOURCE_ERROR = 506;
     public static final int REPLY_NOT_ALLOWED = 530;
     public static final int REPLY_NOT_IMPLEMENTED = 540;
     public static final int REPLY_INTERNAL_ERROR = 541;

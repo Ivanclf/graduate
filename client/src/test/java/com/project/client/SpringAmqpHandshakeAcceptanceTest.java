@@ -51,10 +51,15 @@ class SpringAmqpHandshakeAcceptanceTest {
             assertEquals(1, channel.getChannelNumber());
 
             Map<String, Object> serverProperties = connection.getDelegate().getServerProperties();
-            System.out.println("ACCEPTANCE spring_amqp_version="
-                    + CachingConnectionFactory.class.getPackage().getImplementationVersion());
-            System.out.println("ACCEPTANCE rabbitmq_client_version="
-                    + com.rabbitmq.client.ConnectionFactory.class.getPackage().getImplementationVersion());
+            String springAmqpVersion = CachingConnectionFactory.class.getPackage().getImplementationVersion();
+            String rabbitClientVersion =
+                    com.rabbitmq.client.ConnectionFactory.class.getPackage().getImplementationVersion();
+            assertEquals("4.2.0", springAmqpVersion);
+            assertEquals("5.37.1", rabbitClientVersion);
+            assertEquals("mq", String.valueOf(serverProperties.get("product")));
+            assertEquals(60, connection.getDelegate().getHeartbeat());
+            System.out.println("ACCEPTANCE spring_amqp_version=" + springAmqpVersion);
+            System.out.println("ACCEPTANCE rabbitmq_client_version=" + rabbitClientVersion);
             System.out.println("ACCEPTANCE server_product=" + serverProperties.get("product"));
             System.out.println("ACCEPTANCE negotiated_heartbeat=" + connection.getDelegate().getHeartbeat());
             System.out.println("ACCEPTANCE channel_open=true channel=" + channel.getChannelNumber()

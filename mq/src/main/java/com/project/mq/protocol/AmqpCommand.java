@@ -244,6 +244,308 @@ public sealed interface AmqpCommand {
         }
     }
 
+    record QueueDeclare(int channel, int ticket, String queue, boolean passive, boolean durable,
+                        boolean exclusive, boolean autoDelete, boolean noWait,
+                        Map<String, Object> arguments) implements AmqpCommand {
+        public QueueDeclare {
+            requireChannel(channel);
+            unsignedShort(ticket, "ticket");
+            queue = requireShortstr(queue, "queue");
+            arguments = immutableTable(arguments, "arguments");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.QUEUE_DECLARE;
+        }
+    }
+
+    record QueueDeclareOk(int channel, String queue, long messageCount, long consumerCount)
+            implements AmqpCommand {
+        public QueueDeclareOk {
+            requireChannel(channel);
+            queue = requireShortstr(queue, "queue");
+            messageCount = unsignedInt(messageCount, "messageCount");
+            consumerCount = unsignedInt(consumerCount, "consumerCount");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.QUEUE_DECLARE_OK;
+        }
+    }
+
+    record QueuePurge(int channel, int ticket, String queue, boolean noWait) implements AmqpCommand {
+        public QueuePurge {
+            requireChannel(channel);
+            unsignedShort(ticket, "ticket");
+            queue = requireShortstr(queue, "queue");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.QUEUE_PURGE;
+        }
+    }
+
+    record QueuePurgeOk(int channel, long messageCount) implements AmqpCommand {
+        public QueuePurgeOk {
+            requireChannel(channel);
+            messageCount = unsignedInt(messageCount, "messageCount");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.QUEUE_PURGE_OK;
+        }
+    }
+
+    record QueueDelete(int channel, int ticket, String queue, boolean ifUnused, boolean ifEmpty,
+                       boolean noWait) implements AmqpCommand {
+        public QueueDelete {
+            requireChannel(channel);
+            unsignedShort(ticket, "ticket");
+            queue = requireShortstr(queue, "queue");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.QUEUE_DELETE;
+        }
+    }
+
+    record QueueDeleteOk(int channel, long messageCount) implements AmqpCommand {
+        public QueueDeleteOk {
+            requireChannel(channel);
+            messageCount = unsignedInt(messageCount, "messageCount");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.QUEUE_DELETE_OK;
+        }
+    }
+
+    record BasicQos(int channel, long prefetchSize, int prefetchCount, boolean global)
+            implements AmqpCommand {
+        public BasicQos {
+            requireChannel(channel);
+            prefetchSize = unsignedInt(prefetchSize, "prefetchSize");
+            prefetchCount = unsignedShort(prefetchCount, "prefetchCount");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_QOS;
+        }
+    }
+
+    record BasicQosOk(int channel) implements AmqpCommand {
+        public BasicQosOk {
+            requireChannel(channel);
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_QOS_OK;
+        }
+    }
+
+    record BasicConsume(int channel, int ticket, String queue, String consumerTag,
+                        boolean noLocal, boolean noAck, boolean exclusive, boolean noWait,
+                        Map<String, Object> arguments) implements AmqpCommand {
+        public BasicConsume {
+            requireChannel(channel);
+            unsignedShort(ticket, "ticket");
+            queue = requireShortstr(queue, "queue");
+            consumerTag = requireShortstr(consumerTag, "consumerTag");
+            arguments = immutableTable(arguments, "arguments");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_CONSUME;
+        }
+    }
+
+    record BasicConsumeOk(int channel, String consumerTag) implements AmqpCommand {
+        public BasicConsumeOk {
+            requireChannel(channel);
+            consumerTag = requireShortstr(consumerTag, "consumerTag");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_CONSUME_OK;
+        }
+    }
+
+    record BasicCancel(int channel, String consumerTag, boolean noWait) implements AmqpCommand {
+        public BasicCancel {
+            requireChannel(channel);
+            consumerTag = requireShortstr(consumerTag, "consumerTag");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_CANCEL;
+        }
+    }
+
+    record BasicCancelOk(int channel, String consumerTag) implements AmqpCommand {
+        public BasicCancelOk {
+            requireChannel(channel);
+            consumerTag = requireShortstr(consumerTag, "consumerTag");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_CANCEL_OK;
+        }
+    }
+
+    record BasicPublish(int channel, int ticket, String exchange, String routingKey,
+                        boolean mandatory, boolean immediate) implements AmqpCommand {
+        public BasicPublish {
+            requireChannel(channel);
+            unsignedShort(ticket, "ticket");
+            exchange = requireShortstr(exchange, "exchange");
+            routingKey = requireShortstr(routingKey, "routingKey");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_PUBLISH;
+        }
+    }
+
+    record BasicReturn(int channel, int replyCode, String replyText, String exchange,
+                       String routingKey) implements AmqpCommand {
+        public BasicReturn {
+            requireChannel(channel);
+            unsignedShort(replyCode, "replyCode");
+            replyText = requireShortstr(replyText, "replyText");
+            exchange = requireShortstr(exchange, "exchange");
+            routingKey = requireShortstr(routingKey, "routingKey");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_RETURN;
+        }
+    }
+
+    record BasicDeliver(int channel, String consumerTag, long deliveryTag, boolean redelivered,
+                        String exchange, String routingKey) implements AmqpCommand {
+        public BasicDeliver {
+            requireChannel(channel);
+            consumerTag = requireShortstr(consumerTag, "consumerTag");
+            deliveryTag = unsignedDeliveryTag(deliveryTag, "deliveryTag");
+            exchange = requireShortstr(exchange, "exchange");
+            routingKey = requireShortstr(routingKey, "routingKey");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_DELIVER;
+        }
+    }
+
+    record BasicGet(int channel, int ticket, String queue, boolean noAck) implements AmqpCommand {
+        public BasicGet {
+            requireChannel(channel);
+            unsignedShort(ticket, "ticket");
+            queue = requireShortstr(queue, "queue");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_GET;
+        }
+    }
+
+    record BasicGetOk(int channel, long deliveryTag, boolean redelivered, String exchange,
+                      String routingKey, long messageCount) implements AmqpCommand {
+        public BasicGetOk {
+            requireChannel(channel);
+            deliveryTag = unsignedDeliveryTag(deliveryTag, "deliveryTag");
+            exchange = requireShortstr(exchange, "exchange");
+            routingKey = requireShortstr(routingKey, "routingKey");
+            messageCount = unsignedInt(messageCount, "messageCount");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_GET_OK;
+        }
+    }
+
+    record BasicGetEmpty(int channel, String clusterId) implements AmqpCommand {
+        public BasicGetEmpty {
+            requireChannel(channel);
+            clusterId = requireShortstr(clusterId, "clusterId");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_GET_EMPTY;
+        }
+    }
+
+    record BasicAck(int channel, long deliveryTag, boolean multiple) implements AmqpCommand {
+        public BasicAck {
+            requireChannel(channel);
+            deliveryTag = unsignedDeliveryTag(deliveryTag, "deliveryTag");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_ACK;
+        }
+    }
+
+    record BasicReject(int channel, long deliveryTag, boolean requeue) implements AmqpCommand {
+        public BasicReject {
+            requireChannel(channel);
+            deliveryTag = unsignedDeliveryTag(deliveryTag, "deliveryTag");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_REJECT;
+        }
+    }
+
+    record BasicNack(int channel, long deliveryTag, boolean multiple, boolean requeue)
+            implements AmqpCommand {
+        public BasicNack {
+            requireChannel(channel);
+            deliveryTag = unsignedDeliveryTag(deliveryTag, "deliveryTag");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.BASIC_NACK;
+        }
+    }
+
+    record ExchangeDeclare(int channel, int ticket, String exchange, String type,
+                           boolean passive, boolean durable, boolean autoDelete, boolean internal,
+                           boolean noWait, Map<String, Object> arguments) implements AmqpCommand {
+        public ExchangeDeclare {
+            requireChannel(channel);
+            unsignedShort(ticket, "ticket");
+            exchange = requireShortstr(exchange, "exchange");
+            type = requireShortstr(type, "type");
+            arguments = immutableTable(arguments, "arguments");
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.EXCHANGE_DECLARE;
+        }
+    }
+
     private static int unsignedOctet(int value, String name) {
         if (value < 0 || value > 0xFF) {
             throw new IllegalArgumentException(name + " must fit an unsigned octet, got " + value);
@@ -261,6 +563,13 @@ public sealed interface AmqpCommand {
     private static long unsignedInt(long value, String name) {
         if (value < 0 || value > 0xFFFF_FFFFL) {
             throw new IllegalArgumentException(name + " must fit an unsigned 32-bit long, got " + value);
+        }
+        return value;
+    }
+
+    private static long unsignedDeliveryTag(long value, String name) {
+        if (value < 0) {
+            throw new IllegalArgumentException(name + " exceeds local signed 64-bit range: " + value);
         }
         return value;
     }

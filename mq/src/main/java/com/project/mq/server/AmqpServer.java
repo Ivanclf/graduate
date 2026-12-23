@@ -68,6 +68,7 @@ public class AmqpServer implements SmartLifecycle {
                 new DefaultThreadFactory("mq-amqp-boss"), ioHandlerFactory);
         workerGroup = new MultiThreadIoEventLoopGroup(1,
                 new DefaultThreadFactory("mq-amqp-worker"), ioHandlerFactory);
+        AmqpBroker newBroker = new AmqpBroker(properties);
         try {
             ServerBootstrap bootstrap = new ServerBootstrap()
                     .group(bossGroup, workerGroup)
@@ -88,7 +89,8 @@ public class AmqpServer implements SmartLifecycle {
                                     .addLast("protocolHeaderDecoder", new AmqpProtocolHeaderDecoder())
                                     .addLast("frameDecoder", new AmqpFrameDecoder(properties.getFrameMax()))
                                     .addLast("frameEncoder", new AmqpFrameEncoder(properties.getFrameMax()))
-                                    .addLast("connectionHandler", new AmqpConnectionHandler(properties));
+                                    .addLast("connectionHandler",
+                                            new AmqpConnectionHandler(properties, System::nanoTime, newBroker));
                         }
                     });
             ChannelFuture bind = bootstrap.bind(properties.getHost(), properties.getPort())

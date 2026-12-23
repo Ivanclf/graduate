@@ -2,8 +2,11 @@ package com.project.mq.server;
 
 import com.project.mq.protocol.AmqpCommand;
 import com.project.mq.protocol.AmqpCommandCodec;
+import com.project.mq.protocol.AmqpChannelException;
 import com.project.mq.protocol.AmqpConstants;
+import com.project.mq.protocol.AmqpContentHeader;
 import com.project.mq.protocol.AmqpFrame;
+import com.project.mq.protocol.AmqpFrameEncoder;
 import com.project.mq.protocol.AmqpFrameType;
 import com.project.mq.protocol.AmqpMethod;
 import com.project.mq.protocol.AmqpProtocolException;
@@ -21,25 +24,25 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
- * Connection-scoped AMQP 0-9-1 state for the T02 subset.
+ * Connection-scoped AMQP 0-9-1 state for the T03 subset.
  *
  * <p>Each TCP connection gets one handler instance. It drives the documented
  * start/start-ok/tune/tune-ok/open/open-ok exchange, accepts channel.open/close on
- * nonzero logical channels, checks negotiated limits, and exchanges heartbeats at
- * half the negotiated period. Fatal protocol errors become standard
- * {@code connection.close} method frames.</p>
+ * nonzero logical channels, checks negotiated limits, exchanges heartbeats at half the
+ * negotiated period, and delegates queue/delivery state to the server-wide
+ * {@link AmqpBroker}. Fatal protocol errors become {@code connection.close}; soft
+ * queue/basic errors become {@code channel.close} without killing other channels.</p>
  */
 final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
@@ -53,25 +56,31 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private final long connectionId = NEXT_CONNECTION_ID.incrementAndGet();
     private final AmqpServerProperties properties;
     private final LongSupplier clock;
-    private final Set<Integer> openChannels = new HashSet<>();
+    private final AmqpBroker broker;
+    private final Map<Integer, AmqpBroker.ChannelSession> channels = new LinkedHashMap<>();
 
     private State state = State.AWAIT_PROTOCOL_HEADER;
     private int negotiatedChannelMax;
-    private int negotiatedFrameMax;
+    private volatile int negotiatedFrameMax;
     private int heartbeatSeconds;
-    private long lastInboundNanos;
-    private long lastOutboundNanos;
+    private volatile long lastInboundNanos;
+    private volatile long lastOutboundNanos;
     private ScheduledFuture<?> heartbeatTask;
     private ScheduledFuture<?> closeOkTimeout;
     private ScheduledFuture<?> handshakeTimeoutTask;
 
     AmqpConnectionHandler(AmqpServerProperties properties) {
-        this(properties, System::nanoTime);
+        this(properties, System::nanoTime, new AmqpBroker(properties));
     }
 
     AmqpConnectionHandler(AmqpServerProperties properties, LongSupplier clock) {
+        this(properties, clock, new AmqpBroker(properties));
+    }
+
+    AmqpConnectionHandler(AmqpServerProperties properties, LongSupplier clock, AmqpBroker broker) {
         this.properties = Objects.requireNonNull(properties, "properties");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.broker = Objects.requireNonNull(broker, "broker");
         this.negotiatedChannelMax = properties.getChannelMax();
         this.negotiatedFrameMax = properties.getFrameMax();
         long now = clock.getAsLong();
@@ -94,7 +103,8 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         cancelHeartbeat();
         cancelHandshakeTimeout();
         cancelCloseOkTimeout();
-        openChannels.clear();
+        broker.connectionClosed(connectionId);
+        channels.clear();
         state = State.CLOSED;
         LOG.debug("connection={} inactive", connectionId);
         context.fireChannelInactive();
@@ -111,6 +121,8 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                 throw new IllegalStateException("Unexpected inbound message "
                         + message.getClass().getName());
             }
+        } catch (AmqpChannelException channelError) {
+            respondChannelError(context, channelError);
         } catch (AmqpProtocolException protocolError) {
             respondProtocolError(context, protocolError);
         } catch (FrameProtocolException frameError) {
@@ -142,11 +154,15 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
     private void onFrame(ChannelHandlerContext context, AmqpFrame frame) {
         lastInboundNanos = clock.getAsLong();
-        if (frame.type() == AmqpFrameType.HEARTBEAT) {
-            LOG.debug("connection={} RECV heartbeat channel=0", connectionId);
+        if (state == State.CLOSED) {
             return;
         }
-        if (state == State.CLOSED) {
+        if (frame.wireSize() > negotiatedFrameMax) {
+            throw FrameProtocolException.frameError("Inbound frame size " + frame.wireSize()
+                    + " exceeds negotiated frame-max " + negotiatedFrameMax);
+        }
+        if (frame.type() == AmqpFrameType.HEARTBEAT) {
+            LOG.debug("connection={} RECV heartbeat channel=0", connectionId);
             return;
         }
         if (state == State.CLOSING) {
@@ -157,20 +173,41 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             throw AmqpProtocolException.commandInvalid(
                     "An AMQP frame arrived before the protocol header", 0, 0);
         }
-        if (frame.wireSize() > negotiatedFrameMax) {
-            throw FrameProtocolException.frameError("Inbound frame size " + frame.wireSize()
-                    + " exceeds negotiated frame-max " + negotiatedFrameMax);
-        }
         if (frame.type() != AmqpFrameType.METHOD) {
-            throw AmqpProtocolException.unexpectedFrame(
-                    "Unexpected " + frame.type() + " frame in state " + state, 0, 0);
+            if (state != State.OPEN || frame.channel() == 0) {
+                throw AmqpProtocolException.unexpectedFrame(
+                        "Unexpected " + frame.type() + " frame in state " + state, 0, 0);
+            }
+            handleContentFrame(frame);
+            return;
         }
 
         AmqpCommand command = AmqpCommandCodec.decode(frame);
         LOG.debug("connection={} RECV {} channel={}", connectionId,
                 command.method().amqpName(), command.channel());
+        AmqpBroker.ChannelSession session = command.channel() == 0
+                ? null : channels.get(command.channel());
+        if (session != null && session.isClosing()) {
+            if (command instanceof AmqpCommand.ChannelCloseOk closeOk) {
+                finishChannelClose(session, closeOk);
+            } else {
+                LOG.debug("connection={} DROP {} on closing channel={}", connectionId,
+                        command.method().amqpName(), command.channel());
+            }
+            return;
+        }
+        if (session != null && session.isAwaitingContent()) {
+            throw AmqpProtocolException.unexpectedFrame(
+                    "Expected content HEADER/BODY on channel " + session.number()
+                            + " but received " + command.method().amqpName(),
+                    command.method().classId(), command.method().methodId());
+        }
         if (command instanceof AmqpCommand.ConnectionClose close) {
             handleConnectionClose(context, close);
+            return;
+        }
+        if (command instanceof AmqpCommand.ChannelCloseOk closeOk) {
+            finishChannelClose(session, closeOk);
             return;
         }
         switch (command) {
@@ -179,9 +216,59 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             case AmqpCommand.ConnectionOpen open -> handleOpen(context, open);
             case AmqpCommand.ChannelOpen channelOpen -> handleChannelOpen(context, channelOpen);
             case AmqpCommand.ChannelClose channelClose -> handleChannelClose(context, channelClose);
+            case AmqpCommand.QueueDeclare declare -> handleQueueDeclare(context, declare);
+            case AmqpCommand.QueuePurge purge -> handleQueuePurge(context, purge);
+            case AmqpCommand.QueueDelete delete -> handleQueueDelete(context, delete);
+            case AmqpCommand.BasicQos qos -> handleQos(context, qos);
+            case AmqpCommand.BasicConsume consume -> handleConsume(context, consume);
+            case AmqpCommand.BasicCancel cancel -> handleCancel(context, cancel);
+            case AmqpCommand.BasicPublish publish -> handlePublish(context, publish);
+            case AmqpCommand.BasicGet get -> handleGet(context, get);
+            case AmqpCommand.BasicAck ack -> handleAck(context, ack);
+            case AmqpCommand.BasicReject reject -> handleReject(context, reject);
+            case AmqpCommand.BasicNack nack -> handleNack(context, nack);
+            case AmqpCommand.ExchangeDeclare exchangeDeclare -> throw AmqpProtocolException.notImplemented(
+                    "exchange.declare is not supported by the T03 default-exchange prototype",
+                    exchangeDeclare.method().classId(), exchangeDeclare.method().methodId());
             default -> throw commandInvalid("Unexpected " + command.method().amqpName()
                     + " from client in state " + state, command.method());
         }
+    }
+
+    private void handleContentFrame(AmqpFrame frame) {
+        AmqpBroker.ChannelSession session = channels.get(frame.channel());
+        if (session == null) {
+            throw AmqpProtocolException.unexpectedFrame(
+                    "Unexpected " + frame.type() + " frame on unopened channel " + frame.channel(), 0, 0);
+        }
+        if (session.isClosing()) {
+            LOG.debug("connection={} DROP {} on closing channel={}", connectionId,
+                    frame.type(), frame.channel());
+            return;
+        }
+        if (frame.type() == AmqpFrameType.HEADER) {
+            if (!session.isAwaitingContent() || session.hasContentHeader()) {
+                throw AmqpProtocolException.unexpectedFrame(
+                        "Unexpected content HEADER on channel " + frame.channel(), 0, 0);
+            }
+            AmqpContentHeader header = AmqpContentHeader.decode(frame);
+            LOG.debug("connection={} RECV content-header channel={} payloadSize={} bodySize={}",
+                    connectionId, frame.channel(), frame.payloadSize(), header.bodySize());
+            broker.receiveHeader(session, header);
+            return;
+        }
+        if (frame.type() == AmqpFrameType.BODY) {
+            if (!session.isAwaitingContent() || !session.hasContentHeader()) {
+                throw AmqpProtocolException.unexpectedFrame(
+                        "BODY arrived before a content HEADER on channel " + frame.channel(), 0, 0);
+            }
+            LOG.debug("connection={} RECV content-body channel={} payloadSize={}",
+                    connectionId, frame.channel(), frame.payloadSize());
+            broker.receiveBody(session, frame.payload());
+            return;
+        }
+        throw AmqpProtocolException.unexpectedFrame(
+                "Unexpected " + frame.type() + " frame in state " + state, 0, 0);
     }
 
     private void handleStartOk(ChannelHandlerContext context, AmqpCommand.ConnectionStartOk startOk) {
@@ -218,6 +305,10 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
         negotiatedChannelMax = tuneOk.channelMax();
         negotiatedFrameMax = (int) tuneOk.frameMax();
+        AmqpFrameEncoder encoder = context.pipeline().get(AmqpFrameEncoder.class);
+        if (encoder != null) {
+            encoder.setMaxFrameSize(negotiatedFrameMax);
+        }
         state = State.AWAIT_OPEN;
         LOG.debug("connection={} negotiated channel-max={} frame-max={} heartbeat={}s",
                 connectionId, negotiatedChannelMax, negotiatedFrameMax, tuneOk.heartbeat());
@@ -249,20 +340,113 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                             + " exceeds negotiated channel-max " + negotiatedChannelMax,
                     AmqpMethod.CHANNEL_OPEN.classId(), AmqpMethod.CHANNEL_OPEN.methodId());
         }
-        if (!openChannels.add(open.channel())) {
+        if (channels.containsKey(open.channel())) {
             throw AmqpProtocolException.channelError("channel " + open.channel() + " is already open",
                     AmqpMethod.CHANNEL_OPEN.classId(), AmqpMethod.CHANNEL_OPEN.methodId());
         }
+        AmqpBroker.ChannelSession session = broker.openChannel(connectionId, open.channel(),
+                new ChannelSink(context, open.channel()));
+        channels.put(open.channel(), session);
         send(context, new AmqpCommand.ChannelOpenOk(open.channel(), ""));
     }
 
     private void handleChannelClose(ChannelHandlerContext context, AmqpCommand.ChannelClose close) {
         requireState(State.OPEN, close.method());
-        if (!openChannels.remove(close.channel())) {
+        AmqpBroker.ChannelSession session = channels.remove(close.channel());
+        if (session == null) {
             throw AmqpProtocolException.channelError("channel " + close.channel() + " is not open",
                     AmqpMethod.CHANNEL_CLOSE.classId(), AmqpMethod.CHANNEL_CLOSE.methodId());
         }
+        broker.releaseChannel(session);
+        broker.forgetChannel(session);
         send(context, new AmqpCommand.ChannelCloseOk(close.channel()));
+    }
+
+    private void finishChannelClose(AmqpBroker.ChannelSession session, AmqpCommand.ChannelCloseOk closeOk) {
+        if (session == null || !session.isClosing()) {
+            throw AmqpProtocolException.commandInvalid(
+                    "Unexpected channel.close-ok for channel " + closeOk.channel(),
+                    closeOk.method().classId(), closeOk.method().methodId());
+        }
+        channels.remove(closeOk.channel());
+        broker.forgetChannel(session);
+        LOG.debug("connection={} channel={} closed after channel.close-ok", connectionId,
+                closeOk.channel());
+    }
+
+    private AmqpBroker.ChannelSession requireOpenSession(int channel, AmqpMethod method) {
+        requireState(State.OPEN, method);
+        AmqpBroker.ChannelSession session = channels.get(channel);
+        if (session == null || session.isClosing()) {
+            throw AmqpProtocolException.channelError("channel " + channel + " is not open",
+                    method.classId(), method.methodId());
+        }
+        return session;
+    }
+
+    private void handleQueueDeclare(ChannelHandlerContext context, AmqpCommand.QueueDeclare command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        AmqpBroker.Declaration declaration = broker.declare(session, command);
+        if (!command.noWait()) {
+            send(context, new AmqpCommand.QueueDeclareOk(command.channel(), declaration.queue(),
+                    declaration.messageCount(), declaration.consumerCount()));
+        }
+    }
+
+    private void handleQueuePurge(ChannelHandlerContext context, AmqpCommand.QueuePurge command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        long count = broker.purge(session, command);
+        if (!command.noWait()) {
+            send(context, new AmqpCommand.QueuePurgeOk(command.channel(), count));
+        }
+    }
+
+    private void handleQueueDelete(ChannelHandlerContext context, AmqpCommand.QueueDelete command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        long count = broker.delete(session, command);
+        if (!command.noWait()) {
+            send(context, new AmqpCommand.QueueDeleteOk(command.channel(), count));
+        }
+    }
+
+    private void handleQos(ChannelHandlerContext context, AmqpCommand.BasicQos command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.qos(session, command);
+    }
+
+    private void handleConsume(ChannelHandlerContext context, AmqpCommand.BasicConsume command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.consume(session, command);
+    }
+
+    private void handleCancel(ChannelHandlerContext context, AmqpCommand.BasicCancel command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.cancel(session, command);
+    }
+
+    private void handlePublish(ChannelHandlerContext context, AmqpCommand.BasicPublish command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.publishStart(session, command);
+    }
+
+    private void handleGet(ChannelHandlerContext context, AmqpCommand.BasicGet command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.basicGet(session, command);
+    }
+
+    private void handleAck(ChannelHandlerContext context, AmqpCommand.BasicAck command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.ack(session, command);
+    }
+
+    private void handleReject(ChannelHandlerContext context, AmqpCommand.BasicReject command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.reject(session, command);
+    }
+
+    private void handleNack(ChannelHandlerContext context, AmqpCommand.BasicNack command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.nack(session, command);
     }
 
     private void handleConnectionClose(ChannelHandlerContext context, AmqpCommand.ConnectionClose close) {
@@ -271,7 +455,8 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         cancelHeartbeat();
         cancelHandshakeTimeout();
         cancelCloseOkTimeout();
-        openChannels.clear();
+        broker.connectionClosed(connectionId);
+        channels.clear();
         state = State.CLOSED;
         send(context, new AmqpCommand.ConnectionCloseOk()).addListener(ChannelFutureListener.CLOSE);
     }
@@ -324,10 +509,87 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     }
 
     private ChannelFuture send(ChannelHandlerContext context, AmqpCommand command) {
-        lastOutboundNanos = clock.getAsLong();
         LOG.debug("connection={} SEND {} channel={}", connectionId,
                 command.method().amqpName(), command.channel());
-        return context.writeAndFlush(AmqpCommandCodec.encode(command));
+        return writeFrame(context, AmqpCommandCodec.encode(command));
+    }
+
+    private ChannelFuture writeFrame(ChannelHandlerContext context, AmqpFrame frame) {
+        lastOutboundNanos = clock.getAsLong();
+        return context.writeAndFlush(frame);
+    }
+
+    private void sendContent(ChannelHandlerContext context, int channel, byte[] headerPayload,
+                             byte[] body) {
+        if ((long) headerPayload.length + AmqpConstants.FRAME_OVERHEAD > negotiatedFrameMax) {
+            throw new IllegalStateException("Outbound content header wire size "
+                    + ((long) headerPayload.length + AmqpConstants.FRAME_OVERHEAD)
+                    + " exceeds negotiated frame-max " + negotiatedFrameMax);
+        }
+        LOG.debug("connection={} SEND content-header channel={} payloadSize={} bodySize={}",
+                connectionId, channel, headerPayload.length, body.length);
+        writeFrame(context, new AmqpFrame(AmqpFrameType.HEADER, channel, headerPayload));
+        int maxPayload = negotiatedFrameMax - AmqpConstants.FRAME_OVERHEAD;
+        for (int offset = 0; offset < body.length; offset += maxPayload) {
+            int length = Math.min(maxPayload, body.length - offset);
+            byte[] fragment = Arrays.copyOfRange(body, offset, offset + length);
+            LOG.debug("connection={} SEND content-body channel={} payloadSize={}", connectionId,
+                    channel, fragment.length);
+            writeFrame(context, new AmqpFrame(AmqpFrameType.BODY, channel, fragment));
+        }
+    }
+
+    private final class ChannelSink implements AmqpBroker.Sink {
+        private final ChannelHandlerContext context;
+        private final int channel;
+
+        private ChannelSink(ChannelHandlerContext context, int channel) {
+            this.context = context;
+            this.channel = channel;
+        }
+
+        @Override
+        public void send(AmqpCommand command) {
+            if (command.channel() != channel) {
+                throw new IllegalArgumentException("Broker command for channel " + command.channel()
+                        + " sent through channel " + channel);
+            }
+            AmqpConnectionHandler.this.send(context, command);
+        }
+
+        @Override
+        public void sendContent(byte[] headerPayload, byte[] body) {
+            AmqpConnectionHandler.this.sendContent(context, channel, headerPayload, body);
+        }
+
+        @Override
+        public boolean isActive() {
+            return context.channel().isActive();
+        }
+
+        @Override
+        public int maxFrameSize() {
+            return negotiatedFrameMax;
+        }
+    }
+
+    private void respondChannelError(ChannelHandlerContext context, AmqpChannelException error) {
+        if (state != State.OPEN) {
+            LOG.debug("connection={} suppressed channel error {} in state {}", connectionId,
+                    error.replyName(), state);
+            return;
+        }
+        AmqpBroker.ChannelSession session = channels.get(error.channel());
+        if (session == null || session.isClosing()) {
+            LOG.debug("connection={} suppressed channel error {} for unavailable channel {}",
+                    connectionId, error.replyName(), error.channel());
+            return;
+        }
+        LOG.warn("connection={} channel={} error {} ({}): {}", connectionId, error.channel(),
+                error.replyName(), error.replyCode(), error.getMessage());
+        broker.releaseChannel(session);
+        send(context, new AmqpCommand.ChannelClose(error.channel(), error.replyCode(),
+                error.replyText(), error.classId(), error.methodId()));
     }
 
     private void respondProtocolError(ChannelHandlerContext context, AmqpProtocolException error) {
@@ -341,6 +603,8 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         cancelHeartbeat();
         cancelHandshakeTimeout();
         cancelCloseOkTimeout();
+        broker.connectionClosed(connectionId);
+        channels.clear();
         state = State.CLOSING;
         send(context, new AmqpCommand.ConnectionClose(
                 error.replyCode(), error.replyText(), error.classId(), error.methodId()));
@@ -359,6 +623,8 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         cancelHeartbeat();
         cancelHandshakeTimeout();
         cancelCloseOkTimeout();
+        broker.connectionClosed(connectionId);
+        channels.clear();
         State previous = state;
         state = State.CLOSED;
         if (previous == State.CLOSING) {

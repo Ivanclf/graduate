@@ -23,6 +23,7 @@ public class AmqpServerProperties {
     private int heartbeat = 60;
     private Duration handshakeTimeout = Duration.ofSeconds(10);
     private int maxConnections = 1024;
+    private int maxMessageSize = 16 * 1024 * 1024;
     private String username = "guest";
     private String password = "guest";
     private String virtualHost = "/";
@@ -83,6 +84,14 @@ public class AmqpServerProperties {
         this.maxConnections = maxConnections;
     }
 
+    public int getMaxMessageSize() {
+        return maxMessageSize;
+    }
+
+    public void setMaxMessageSize(int maxMessageSize) {
+        this.maxMessageSize = maxMessageSize;
+    }
+
     public String getUsername() {
         return username;
     }
@@ -140,6 +149,10 @@ public class AmqpServerProperties {
         if (maxConnections < 1) {
             throw new IllegalArgumentException(
                     "mq.amqp.max-connections must be at least 1, got " + maxConnections);
+        }
+        if (maxMessageSize < 1) {
+            throw new IllegalArgumentException(
+                    "mq.amqp.max-message-size must be positive, got " + maxMessageSize);
         }
         Objects.requireNonNull(username, "username");
         Objects.requireNonNull(password, "password");

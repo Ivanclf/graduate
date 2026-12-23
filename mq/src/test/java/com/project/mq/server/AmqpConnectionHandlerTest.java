@@ -215,9 +215,9 @@ class AmqpConnectionHandlerTest {
             channel.writeInbound(AmqpProtocolHeader.AMQP_0_9_1);
             expect(channel, ConnectionStart.class);
             channel.writeInbound(new AmqpFrame(AmqpFrameType.METHOD, 0,
-                    new byte[]{0x00, 0x32, 0x00, 0x0A}));
+                    new byte[]{0x00, 0x63, 0x00, 0x01}));
 
-            assertCloseThenAcceptCloseOk(channel, 540, "NOT-IMPLEMENTED", 0x32, 0x0A);
+            assertCloseThenAcceptCloseOk(channel, 540, "NOT-IMPLEMENTED", 0x63, 0x01);
         } finally {
             channel.finishAndReleaseAll();
         }

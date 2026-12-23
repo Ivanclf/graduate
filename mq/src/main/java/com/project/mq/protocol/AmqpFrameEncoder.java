@@ -14,13 +14,22 @@ import java.util.Objects;
  */
 public final class AmqpFrameEncoder extends MessageToByteEncoder<AmqpFrame> {
 
-    private final int maxFrameSize;
+    private volatile int maxFrameSize;
 
     public AmqpFrameEncoder() {
         this(AmqpConstants.DEFAULT_FRAME_MAX);
     }
 
     public AmqpFrameEncoder(int maxFrameSize) {
+        setMaxFrameSize(maxFrameSize);
+    }
+
+    /**
+     * Applies the connection's negotiated limit after tune-ok. The encoder is constructed
+     * with the server configuration maximum; content must never exceed the smaller value
+     * agreed by the client.
+     */
+    public void setMaxFrameSize(int maxFrameSize) {
         if (maxFrameSize < AmqpConstants.FRAME_OVERHEAD) {
             throw new IllegalArgumentException("maxFrameSize must be at least "
                     + AmqpConstants.FRAME_OVERHEAD + ", got " + maxFrameSize);

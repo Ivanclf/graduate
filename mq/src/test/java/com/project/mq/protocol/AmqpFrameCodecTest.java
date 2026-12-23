@@ -137,6 +137,41 @@ class AmqpFrameCodecTest {
     }
 
     @Test
+    void encoderCanApplyTheNegotiatedLimitAfterConstruction() {
+        AmqpFrameEncoder encoder = new AmqpFrameEncoder(DEFAULT_FRAME_MAX);
+        EmbeddedChannel negotiated = new EmbeddedChannel(encoder);
+        try {
+            assertEquals(DEFAULT_FRAME_MAX, encoder.maxFrameSize());
+            assertTrue(negotiated.writeOutbound(new AmqpFrame(AmqpFrameType.BODY, 1, new byte[1_000])));
+            ByteBuf encoded = negotiated.readOutbound();
+            try {
+                assertEquals(1_008, encoded.readableBytes());
+            } finally {
+                encoded.release();
+            }
+
+            encoder.setMaxFrameSize(64);
+            assertEquals(64, encoder.maxFrameSize());
+            AmqpFrame exactlyAtLimit = new AmqpFrame(AmqpFrameType.BODY, 1,
+                    new byte[64 - FRAME_OVERHEAD]);
+            assertTrue(negotiated.writeOutbound(exactlyAtLimit));
+            ByteBuf smaller = negotiated.readOutbound();
+            try {
+                assertEquals(64, smaller.readableBytes());
+            } finally {
+                smaller.release();
+            }
+            Throwable thrown = assertThrows(Throwable.class,
+                    () -> negotiated.writeOutbound(new AmqpFrame(AmqpFrameType.BODY, 1,
+                            new byte[64 - FRAME_OVERHEAD + 1])));
+            assertFrameError(findFrameError(thrown));
+        } finally {
+            negotiated.finishAndReleaseAll();
+        }
+        assertThrows(IllegalArgumentException.class, () -> encoder.setMaxFrameSize(FRAME_OVERHEAD - 1));
+    }
+
+    @Test
     void wrongFrameEndOctetIsRejectedWithFrameError() {
         byte[] wire = encode(AmqpFrame.heartbeat(), DEFAULT_FRAME_MAX);
         wire[wire.length - 1] = (byte) 0xCF;

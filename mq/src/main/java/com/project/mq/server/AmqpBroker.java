@@ -1,0 +1,760 @@
+package com.project.mq.server;
+
+import com.project.mq.protocol.AmqpChannelException;
+import com.project.mq.protocol.AmqpCommand;
+import com.project.mq.protocol.AmqpCommand.BasicAck;
+import com.project.mq.protocol.AmqpCommand.BasicCancel;
+import com.project.mq.protocol.AmqpCommand.BasicCancelOk;
+import com.project.mq.protocol.AmqpCommand.BasicConsume;
+import com.project.mq.protocol.AmqpCommand.BasicConsumeOk;
+import com.project.mq.protocol.AmqpCommand.BasicDeliver;
+import com.project.mq.protocol.AmqpCommand.BasicGet;
+import com.project.mq.protocol.AmqpCommand.BasicGetEmpty;
+import com.project.mq.protocol.AmqpCommand.BasicGetOk;
+import com.project.mq.protocol.AmqpCommand.BasicNack;
+import com.project.mq.protocol.AmqpCommand.BasicPublish;
+import com.project.mq.protocol.AmqpCommand.BasicQos;
+import com.project.mq.protocol.AmqpCommand.BasicQosOk;
+import com.project.mq.protocol.AmqpCommand.BasicReject;
+import com.project.mq.protocol.AmqpCommand.BasicReturn;
+import com.project.mq.protocol.AmqpCommand.QueueDeclare;
+import com.project.mq.protocol.AmqpCommand.QueueDelete;
+import com.project.mq.protocol.AmqpCommand.QueuePurge;
+import com.project.mq.protocol.AmqpConstants;
+import com.project.mq.protocol.AmqpContentHeader;
+import com.project.mq.protocol.AmqpMethod;
+import com.project.mq.protocol.AmqpProtocolException;
+import com.project.mq.protocol.FrameProtocolException;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Server-wide in-memory queues and per-channel delivery state for T03.
+ *
+ * <p>All mutation happens under this monitor. Netty callbacks that mutate the broker are
+ * serialized by the single worker event loop as well, while the monitor also makes direct
+ * unit calls and broker-originated {@code basic.deliver} frames safe with respect to
+ * acks arriving on another event-loop thread. Messages are removed from a queue only when
+ * delivered or consumed by {@code basic.get}; manual-ack deliveries remain in the
+ * channel's unacked table until acked, rejected or re-queued.</p>
+ *
+ * <p>This is deliberately an in-memory slice: {@code durable} is retained as a declaration
+ * attribute for passive/precondition checks but does not create a durable log (T05).</p>
+ */
+final class AmqpBroker {
+
+    static final String NO_ROUTE_TEXT = "NO-ROUTE - no queue matches the routing key";
+    private static final byte[] EMPTY_BODY = new byte[0];
+
+    private final long maxMessageBytes;
+    private final long maxPendingBytesPerConnection;
+    private final Map<String, QueueState> queues = new LinkedHashMap<>();
+    private final Set<ChannelSession> channels = new LinkedHashSet<>();
+
+    AmqpBroker(AmqpServerProperties properties) {
+        this.maxMessageBytes = properties.getMaxMessageSize();
+        // One connection may assemble up to two maximum-size messages concurrently.
+        // Completed messages leave this budget and belong to the (T09-bounded) queue path.
+        this.maxPendingBytesPerConnection = maxMessageBytes > Long.MAX_VALUE / 2
+                ? Long.MAX_VALUE : maxMessageBytes * 2;
+    }
+
+    /** Outbound operations for one logical channel. */
+    interface Sink {
+        void send(AmqpCommand command);
+
+        void sendContent(byte[] headerPayload, byte[] body);
+
+        boolean isActive();
+
+        int maxFrameSize();
+    }
+
+    record Declaration(String queue, long messageCount, long consumerCount) {
+    }
+
+    /**
+     * Per-logical-channel delivery state. Kept alive while a server-initiated
+     * channel.close waits for close-ok, then removed by {@link #forgetChannel}.
+     */
+    static final class ChannelSession {
+        private final long connectionId;
+        private final int channel;
+        private final Sink sink;
+        private final Map<String, Consumer> consumers = new LinkedHashMap<>();
+        private final LinkedHashMap<Long, Unacked> unacked = new LinkedHashMap<>();
+        private long nextDeliveryTag = 1;
+        private int defaultConsumerPrefetch;
+        private int globalPrefetch;
+        private int globalOutstanding;
+        private boolean closing;
+        private boolean released;
+        private PendingPublish pending;
+
+        private ChannelSession(long connectionId, int channel, Sink sink) {
+            this.connectionId = connectionId;
+            this.channel = channel;
+            this.sink = sink;
+        }
+
+        long connectionId() {
+            return connectionId;
+        }
+
+        int number() {
+            return channel;
+        }
+
+        boolean isClosing() {
+            return closing;
+        }
+
+        boolean isAwaitingContent() {
+            return pending != null;
+        }
+
+        boolean hasContentHeader() {
+            return pending != null && pending.header != null;
+        }
+
+        long pendingBodySize() {
+            return pending == null || pending.header == null ? 0 : pending.header.bodySize();
+        }
+    }
+
+    private static final class QueueState {
+        private final String name;
+        private final boolean durable;
+        private final boolean exclusive;
+        private final boolean autoDelete;
+        private final Map<String, Object> arguments;
+        private final long ownerConnectionId;
+        private final Deque<Message> ready = new ArrayDeque<>();
+        private final List<Consumer> consumers = new ArrayList<>();
+        private int nextConsumer;
+        private boolean hadConsumer;
+        private boolean deleted;
+
+        private QueueState(String name, boolean durable, boolean exclusive, boolean autoDelete,
+                           Map<String, Object> arguments, long ownerConnectionId) {
+            this.name = name;
+            this.durable = durable;
+            this.exclusive = exclusive;
+            this.autoDelete = autoDelete;
+            this.arguments = arguments;
+            this.ownerConnectionId = ownerConnectionId;
+        }
+    }
+
+    private static final class Consumer {
+        private final ChannelSession channel;
+        private final QueueState queue;
+        private final String tag;
+        private final boolean noAck;
+        private final boolean exclusive;
+        private final int prefetchLimit;
+        private int outstanding;
+
+        private Consumer(ChannelSession channel, QueueState queue, String tag, boolean noAck,
+                         boolean exclusive, int prefetchLimit) {
+            this.channel = channel;
+            this.queue = queue;
+            this.tag = tag;
+            this.noAck = noAck;
+            this.exclusive = exclusive;
+            this.prefetchLimit = prefetchLimit;
+        }
+    }
+
+    private static final class Unacked {
+        private final long tag;
+        private final Consumer consumer;
+        private final QueueState queue;
+        private final Message message;
+
+        private Unacked(long tag, Consumer consumer, QueueState queue, Message message) {
+            this.tag = tag;
+            this.consumer = consumer;
+            this.queue = queue;
+            this.message = message;
+        }
+    }
+
+    private static final class PendingPublish {
+        private final BasicPublish command;
+        private AmqpContentHeader header;
+        private final List<byte[]> bodyChunks = new ArrayList<>();
+        private long receivedBytes;
+
+        private PendingPublish(BasicPublish command) {
+            this.command = command;
+        }
+    }
+
+    private static final class Message {
+        private final String exchange;
+        private final String routingKey;
+        private final byte[] header;
+        private final byte[] body;
+        private final boolean redelivered;
+
+        private Message(String exchange, String routingKey, byte[] header, byte[] body,
+                        boolean redelivered) {
+            this.exchange = exchange;
+            this.routingKey = routingKey;
+            this.header = header;
+            this.body = body;
+            this.redelivered = redelivered;
+        }
+
+        private Message redelivered() {
+            return new Message(exchange, routingKey, header, body, true);
+        }
+    }
+
+    synchronized ChannelSession openChannel(long connectionId, int channel, Sink sink) {
+        ChannelSession session = new ChannelSession(connectionId, channel, Objects.requireNonNull(sink));
+        channels.add(session);
+        return session;
+    }
+
+    synchronized void forgetChannel(ChannelSession session) {
+        channels.remove(session);
+    }
+
+    /** Release consumers, pending content and unacked deliveries before sending channel.close. */
+    synchronized void releaseChannel(ChannelSession session) {
+        if (session.released) {
+            return;
+        }
+        session.closing = true;
+        session.released = true;
+        session.pending = null;
+        Set<QueueState> affected = new LinkedHashSet<>();
+
+        for (Consumer consumer : new ArrayList<>(session.consumers.values())) {
+            detachConsumer(session, consumer);
+            affected.add(consumer.queue);
+        }
+        session.consumers.clear();
+
+        requeueUnacked(session, affected);
+        session.globalOutstanding = 0;
+        for (QueueState queue : affected) {
+            autoDeleteIfNeeded(queue);
+        }
+        pumpAffected(affected);
+    }
+
+    /** Clean every channel owned by a closing or failed connection. Idempotent. */
+    synchronized void connectionClosed(long connectionId) {
+        List<ChannelSession> owned = new ArrayList<>();
+        for (ChannelSession session : channels) {
+            if (session.connectionId == connectionId) {
+                owned.add(session);
+                session.closing = true;
+            }
+        }
+        for (ChannelSession session : owned) {
+            releaseChannel(session);
+            channels.remove(session);
+        }
+        for (QueueState queue : new ArrayList<>(queues.values())) {
+            if (queue.exclusive && queue.ownerConnectionId == connectionId) {
+                removeQueue(queue, false);
+            }
+        }
+    }
+
+    synchronized Declaration declare(ChannelSession session, QueueDeclare command) {
+        requireTicket(session, command.ticket(), command.method());
+        String name = command.queue();
+        if (name.isEmpty()) {
+            if (command.passive()) {
+                throw AmqpChannelException.notFound("no queue with an empty name exists", session.channel,
+                        command.method());
+            }
+            name = generatedName("amq.gen-", queues.keySet());
+        }
+        QueueState queue = queues.get(name);
+        if (queue == null) {
+            if (command.passive()) {
+                throw AmqpChannelException.notFound("no queue '" + name + "' in vhost '/'", session.channel,
+                        command.method());
+            }
+            long owner = command.exclusive() ? session.connectionId : -1;
+            queue = new QueueState(name, command.durable(), command.exclusive(), command.autoDelete(),
+                    command.arguments(), owner);
+            queues.put(name, queue);
+            return new Declaration(name, 0, 0);
+        }
+        requireQueueAccess(session, queue, command.method());
+        if (command.passive()) {
+            return new Declaration(name, queue.ready.size(), queue.consumers.size());
+        }
+        if (queue.durable != command.durable()
+                || queue.exclusive != command.exclusive()
+                || queue.autoDelete != command.autoDelete()
+                || !queue.arguments.equals(command.arguments())) {
+            throw AmqpChannelException.preconditionFailed(
+                    "inequivalent declaration for queue '" + name + "' in vhost '/'",
+                    session.channel, command.method());
+        }
+        return new Declaration(name, queue.ready.size(), queue.consumers.size());
+    }
+
+    synchronized long purge(ChannelSession session, QueuePurge command) {
+        requireTicket(session, command.ticket(), command.method());
+        QueueState queue = requireQueue(session, command.queue(), command.method());
+        long count = queue.ready.size();
+        queue.ready.clear();
+        return count;
+    }
+
+    synchronized long delete(ChannelSession session, QueueDelete command) {
+        requireTicket(session, command.ticket(), command.method());
+        QueueState queue = requireQueue(session, command.queue(), command.method());
+        if (command.ifUnused() && !queue.consumers.isEmpty()) {
+            throw AmqpChannelException.preconditionFailed(
+                    "queue '" + queue.name + "' in vhost '/' is in use", session.channel, command.method());
+        }
+        if (command.ifEmpty() && !queue.ready.isEmpty()) {
+            throw AmqpChannelException.preconditionFailed(
+                    "queue '" + queue.name + "' in vhost '/' is not empty", session.channel, command.method());
+        }
+        long count = queue.ready.size();
+        removeQueue(queue, true);
+        return count;
+    }
+
+    synchronized void qos(ChannelSession session, BasicQos command) {
+        if (command.prefetchSize() != 0) {
+            throw AmqpChannelException.notImplemented(
+                    "basic.qos prefetch-size is not supported; use prefetch-count",
+                    session.channel, command.method());
+        }
+        if (command.global()) {
+            session.globalPrefetch = command.prefetchCount();
+        } else {
+            session.defaultConsumerPrefetch = command.prefetchCount();
+        }
+        session.sink.send(new BasicQosOk(session.channel));
+        if (command.global()) {
+            Set<QueueState> affected = new LinkedHashSet<>();
+            for (Consumer consumer : session.consumers.values()) {
+                affected.add(consumer.queue);
+            }
+            pumpAffected(affected);
+        }
+    }
+
+    synchronized void consume(ChannelSession session, BasicConsume command) {
+        requireTicket(session, command.ticket(), command.method());
+        QueueState queue = requireQueue(session, command.queue(), command.method());
+        String tag = command.consumerTag().isEmpty()
+                ? generatedName("amq.ctag-", session.consumers.keySet()) : command.consumerTag();
+        if (session.consumers.containsKey(tag)) {
+            throw AmqpChannelException.notAllowed(
+                    "attempt to reuse consumer tag '" + tag + "' on this channel",
+                    session.channel, command.method());
+        }
+        boolean hasExclusiveConsumer = false;
+        for (Consumer existing : queue.consumers) {
+            if (existing.exclusive) {
+                hasExclusiveConsumer = true;
+                break;
+            }
+        }
+        if ((command.exclusive() && !queue.consumers.isEmpty()) || hasExclusiveConsumer) {
+            throw AmqpChannelException.accessRefused(
+                    "queue '" + queue.name + "' in vhost '/' has an exclusive consumer",
+                    session.channel, command.method());
+        }
+        Consumer consumer = new Consumer(session, queue, tag, command.noAck(), command.exclusive(),
+                session.defaultConsumerPrefetch);
+        session.consumers.put(tag, consumer);
+        queue.consumers.add(consumer);
+        queue.hadConsumer = true;
+        if (!command.noWait()) {
+            session.sink.send(new BasicConsumeOk(session.channel, tag));
+        }
+        pump(queue);
+    }
+
+    synchronized void cancel(ChannelSession session, BasicCancel command) {
+        Consumer consumer = session.consumers.get(command.consumerTag());
+        if (consumer != null) {
+            detachConsumer(session, consumer);
+        }
+        if (!command.noWait()) {
+            session.sink.send(new BasicCancelOk(session.channel, command.consumerTag()));
+        }
+        if (consumer != null) {
+            autoDeleteIfNeeded(consumer.queue);
+            Set<QueueState> affected = new LinkedHashSet<>();
+            affected.add(consumer.queue);
+            pumpAffected(affected);
+        }
+    }
+
+    synchronized void publishStart(ChannelSession session, BasicPublish command) {
+        requireTicket(session, command.ticket(), command.method());
+        if (session.pending != null) {
+            throw AmqpProtocolException.unexpectedFrame(
+                    "basic.publish arrived before the previous content completed",
+                    command.method().classId(), command.method().methodId());
+        }
+        if (!command.exchange().isEmpty()) {
+            throw AmqpChannelException.notFound(
+                    "no exchange '" + command.exchange() + "' in vhost '/'", session.channel,
+                    command.method());
+        }
+        if (command.immediate()) {
+            throw AmqpChannelException.notImplemented(
+                    "basic.publish immediate=true is not supported", session.channel, command.method());
+        }
+        session.pending = new PendingPublish(command);
+    }
+
+    synchronized void receiveHeader(ChannelSession session, AmqpContentHeader header) {
+        PendingPublish pending = session.pending;
+        if (pending == null || pending.header != null) {
+            throw AmqpProtocolException.unexpectedFrame("Unexpected content HEADER", 0, 0);
+        }
+        if (header.bodySize() > maxMessageBytes) {
+            throw FrameProtocolException.frameError("Content body size " + header.bodySize()
+                    + " exceeds mq.amqp.max-message-size " + maxMessageBytes);
+        }
+        long connectionPending = 0;
+        for (ChannelSession other : channels) {
+            if (other.connectionId == session.connectionId) {
+                connectionPending += other.pendingBodySize();
+            }
+        }
+        if (connectionPending > maxPendingBytesPerConnection - header.bodySize()) {
+            throw AmqpChannelException.resourceError(
+                    "connection in-flight content would reach " + connectionPending + "+"
+                            + header.bodySize() + " bytes; per-connection limit is "
+                            + maxPendingBytesPerConnection,
+                    session.channel, pending.command.method());
+        }
+        pending.header = header;
+        if (header.bodySize() == 0) {
+            finishPublish(session);
+        }
+    }
+
+    synchronized void receiveBody(ChannelSession session, byte[] payload) {
+        PendingPublish pending = session.pending;
+        if (pending == null || pending.header == null) {
+            throw AmqpProtocolException.unexpectedFrame("BODY arrived before a content HEADER", 0, 0);
+        }
+        long remaining = pending.header.bodySize() - pending.receivedBytes;
+        if (payload.length > remaining) {
+            throw FrameProtocolException.frameError("BODY payload " + payload.length
+                    + " exceeds the remaining content size " + remaining);
+        }
+        if (payload.length > 0) {
+            // Grow with bytes that actually arrived. A tiny HEADER declaring 16 MiB must not
+            // reserve a 16 MiB array before any BODY is sent.
+            pending.bodyChunks.add(payload);
+            pending.receivedBytes += payload.length;
+        }
+        if (pending.receivedBytes == pending.header.bodySize()) {
+            finishPublish(session);
+        }
+    }
+
+    private void finishPublish(ChannelSession session) {
+        PendingPublish pending = session.pending;
+        session.pending = null;
+        BasicPublish command = pending.command;
+        byte[] body;
+        if (pending.receivedBytes == 0) {
+            body = EMPTY_BODY;
+        } else if (pending.bodyChunks.size() == 1) {
+            body = pending.bodyChunks.get(0);
+        } else {
+            body = new byte[(int) pending.receivedBytes];
+            int offset = 0;
+            for (byte[] chunk : pending.bodyChunks) {
+                System.arraycopy(chunk, 0, body, offset, chunk.length);
+                offset += chunk.length;
+            }
+        }
+        Message message = new Message(command.exchange(), command.routingKey(),
+                pending.header.rawPayload(), body, false);
+        QueueState queue = queues.get(command.routingKey());
+        if (queue == null) {
+            if (command.mandatory()) {
+                session.sink.send(new BasicReturn(session.channel, AmqpConstants.REPLY_NO_ROUTE,
+                        NO_ROUTE_TEXT, "", command.routingKey()));
+                session.sink.sendContent(message.header, message.body);
+            }
+            return;
+        }
+        queue.ready.addLast(message);
+        pump(queue);
+    }
+
+    synchronized void basicGet(ChannelSession session, BasicGet command) {
+        requireTicket(session, command.ticket(), command.method());
+        QueueState queue = requireQueue(session, command.queue(), command.method());
+        if (queue.ready.isEmpty()) {
+            session.sink.send(new BasicGetEmpty(session.channel, ""));
+            return;
+        }
+        Message message = queue.ready.removeFirst();
+        if (!headerFits(session, message)) {
+            queue.ready.addFirst(message);
+            throw AmqpChannelException.frameError(
+                    "message content header exceeds negotiated frame-max " + session.sink.maxFrameSize(),
+                    session.channel, command.method());
+        }
+        long tag = allocateDeliveryTag(session);
+        if (!command.noAck()) {
+            session.unacked.put(tag, new Unacked(tag, null, queue, message));
+        }
+        session.sink.send(new BasicGetOk(session.channel, tag, message.redelivered,
+                message.exchange, message.routingKey, queue.ready.size()));
+        session.sink.sendContent(message.header, message.body);
+    }
+
+    synchronized void ack(ChannelSession session, BasicAck command) {
+        List<Unacked> selected = selectUnacked(session, command.deliveryTag(), command.multiple(),
+                command.method());
+        Set<QueueState> affected = new LinkedHashSet<>();
+        removeUnacked(session, selected, affected);
+        pumpAffected(affected);
+    }
+
+    synchronized void nack(ChannelSession session, BasicNack command) {
+        List<Unacked> selected = selectUnacked(session, command.deliveryTag(), command.multiple(),
+                command.method());
+        Set<QueueState> affected = new LinkedHashSet<>();
+        removeUnacked(session, selected, affected);
+        if (command.requeue()) {
+            requeue(selected, affected);
+        }
+        pumpAffected(affected);
+    }
+
+    synchronized void reject(ChannelSession session, BasicReject command) {
+        List<Unacked> selected = selectUnacked(session, command.deliveryTag(), false, command.method());
+        Set<QueueState> affected = new LinkedHashSet<>();
+        removeUnacked(session, selected, affected);
+        if (command.requeue()) {
+            requeue(selected, affected);
+        }
+        pumpAffected(affected);
+    }
+
+    private void pumpAffected(Collection<QueueState> affected) {
+        for (QueueState queue : new ArrayList<>(affected)) {
+            pump(queue);
+        }
+    }
+
+    private void pump(QueueState queue) {
+        while (!queue.deleted && queues.get(queue.name) == queue && !queue.ready.isEmpty()
+                && !queue.consumers.isEmpty()) {
+            int size = queue.consumers.size();
+            Consumer chosen = null;
+            for (int offset = 0; offset < size; offset++) {
+                int index = (queue.nextConsumer + offset) % size;
+                Consumer candidate = queue.consumers.get(index);
+                if (canAccept(candidate, queue.ready.peekFirst())) {
+                    chosen = candidate;
+                    queue.nextConsumer = (index + 1) % size;
+                    break;
+                }
+            }
+            if (chosen == null) {
+                return;
+            }
+            Message message = queue.ready.removeFirst();
+            deliver(chosen, message);
+        }
+    }
+
+    private boolean canAccept(Consumer consumer, Message message) {
+        ChannelSession session = consumer.channel;
+        if (session.closing || session.released || !session.sink.isActive() || !headerFits(session, message)) {
+            return false;
+        }
+        if (consumer.noAck) {
+            return true;
+        }
+        if (consumer.prefetchLimit > 0 && consumer.outstanding >= consumer.prefetchLimit) {
+            return false;
+        }
+        return session.globalPrefetch == 0 || session.globalOutstanding < session.globalPrefetch;
+    }
+
+    private boolean headerFits(ChannelSession session, Message message) {
+        return (long) message.header.length + AmqpConstants.FRAME_OVERHEAD <= session.sink.maxFrameSize();
+    }
+
+    private void deliver(Consumer consumer, Message message) {
+        ChannelSession session = consumer.channel;
+        long tag = allocateDeliveryTag(session);
+        if (!consumer.noAck) {
+            session.unacked.put(tag, new Unacked(tag, consumer, consumer.queue, message));
+            consumer.outstanding++;
+            session.globalOutstanding++;
+        }
+        session.sink.send(new BasicDeliver(session.channel, consumer.tag, tag, message.redelivered,
+                message.exchange, message.routingKey));
+        session.sink.sendContent(message.header, message.body);
+    }
+
+    private long allocateDeliveryTag(ChannelSession session) {
+        if (session.nextDeliveryTag <= 0) {
+            throw AmqpProtocolException.internalError("delivery-tag space exhausted on channel "
+                    + session.channel);
+        }
+        return session.nextDeliveryTag++;
+    }
+
+    private List<Unacked> selectUnacked(ChannelSession session, long deliveryTag, boolean multiple,
+                                        AmqpMethod method) {
+        List<Unacked> selected = new ArrayList<>();
+        if (multiple) {
+            if (deliveryTag == 0) {
+                selected.addAll(session.unacked.values());
+                return selected;
+            }
+            if (!session.unacked.containsKey(deliveryTag)) {
+                throw AmqpChannelException.preconditionFailed("unknown delivery tag " + deliveryTag,
+                        session.channel, method);
+            }
+            for (Map.Entry<Long, Unacked> entry : session.unacked.entrySet()) {
+                if (entry.getKey() <= deliveryTag) {
+                    selected.add(entry.getValue());
+                }
+            }
+            return selected;
+        }
+        Unacked match = session.unacked.get(deliveryTag);
+        if (match == null) {
+            throw AmqpChannelException.preconditionFailed("unknown delivery tag " + deliveryTag,
+                    session.channel, method);
+        }
+        selected.add(match);
+        return selected;
+    }
+
+    private void removeUnacked(ChannelSession session, List<Unacked> selected, Set<QueueState> affected) {
+        for (Unacked delivery : selected) {
+            if (session.unacked.remove(delivery.tag) == null) {
+                continue;
+            }
+            if (delivery.consumer != null) {
+                delivery.consumer.outstanding--;
+                session.globalOutstanding--;
+            }
+            affected.add(delivery.queue);
+        }
+    }
+
+    private void requeue(List<Unacked> selected, Set<QueueState> affected) {
+        for (int index = selected.size() - 1; index >= 0; index--) {
+            Unacked delivery = selected.get(index);
+            QueueState queue = delivery.queue;
+            if (!queue.deleted && queues.get(queue.name) == queue) {
+                queue.ready.addFirst(delivery.message.redelivered());
+                affected.add(queue);
+            }
+        }
+    }
+
+    private void requeueUnacked(ChannelSession session, Set<QueueState> affected) {
+        List<Unacked> outstanding = new ArrayList<>(session.unacked.values());
+        for (int index = outstanding.size() - 1; index >= 0; index--) {
+            Unacked delivery = outstanding.get(index);
+            QueueState queue = delivery.queue;
+            if (!queue.deleted && queues.get(delivery.queue.name) == queue) {
+                queue.ready.addFirst(delivery.message.redelivered());
+                affected.add(queue);
+            }
+        }
+        session.unacked.clear();
+    }
+
+    private void detachConsumer(ChannelSession session, Consumer consumer) {
+        session.consumers.remove(consumer.tag);
+        consumer.queue.consumers.remove(consumer);
+        consumer.queue.nextConsumer = 0;
+    }
+
+    private void autoDeleteIfNeeded(QueueState queue) {
+        if (queue.autoDelete && queue.hadConsumer && queue.consumers.isEmpty()
+                && !queue.deleted && queues.get(queue.name) == queue) {
+            removeQueue(queue, false);
+        }
+    }
+
+    private void removeQueue(QueueState queue, boolean notifyConsumers) {
+        if (queue.deleted || queues.get(queue.name) != queue) {
+            return;
+        }
+        queues.remove(queue.name);
+        queue.deleted = true;
+        queue.ready.clear();
+        List<Consumer> consumers = new ArrayList<>(queue.consumers);
+        queue.consumers.clear();
+        for (Consumer consumer : consumers) {
+            consumer.channel.consumers.remove(consumer.tag);
+            if (notifyConsumers && !consumer.channel.closing && consumer.channel.sink.isActive()) {
+                consumer.channel.sink.send(new BasicCancel(consumer.channel.channel, consumer.tag, true));
+            }
+        }
+    }
+
+    private QueueState requireQueue(ChannelSession session, String name, AmqpMethod method) {
+        if (name.isEmpty()) {
+            throw AmqpChannelException.notFound("no queue with an empty name exists", session.channel, method);
+        }
+        QueueState queue = queues.get(name);
+        if (queue == null) {
+            throw AmqpChannelException.notFound("no queue '" + name + "' in vhost '/'", session.channel, method);
+        }
+        requireQueueAccess(session, queue, method);
+        return queue;
+    }
+
+    private static void requireQueueAccess(ChannelSession session, QueueState queue, AmqpMethod method) {
+        if (queue.exclusive && queue.ownerConnectionId != session.connectionId) {
+            throw AmqpChannelException.resourceLocked(
+                    "queue '" + queue.name + "' in vhost '/' is exclusive to another connection",
+                    session.channel, method);
+        }
+    }
+
+    private static void requireTicket(ChannelSession session, int ticket, AmqpMethod method) {
+        if (ticket != 0) {
+            throw AmqpChannelException.commandInvalid(
+                    "ticket is deprecated and must be zero, got " + ticket, session.channel, method);
+        }
+    }
+
+    private static String generatedName(String prefix, Collection<?> existing) {
+        for (int attempt = 0; attempt < 16; attempt++) {
+            String name = prefix + UUID.randomUUID().toString().replace("-", "");
+            if (!existing.contains(name)) {
+                return name;
+            }
+        }
+        throw new IllegalStateException("could not generate a unique AMQP name with prefix " + prefix);
+    }
+}

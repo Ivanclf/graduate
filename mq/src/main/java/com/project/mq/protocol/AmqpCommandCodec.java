@@ -78,6 +78,101 @@ public final class AmqpCommandCodec {
             case AmqpCommand.ChannelCloseOk ignored -> {
                 // No arguments.
             }
+            case AmqpCommand.QueueDeclare c -> {
+                out.writeShort(c.ticket());
+                out.writeShortstr(c.queue());
+                out.writeBits(c.passive(), c.durable(), c.exclusive(), c.autoDelete(), c.noWait());
+                out.writeTable(c.arguments());
+            }
+            case AmqpCommand.QueueDeclareOk c -> {
+                out.writeShortstr(c.queue());
+                out.writeUnsignedInt(c.messageCount());
+                out.writeUnsignedInt(c.consumerCount());
+            }
+            case AmqpCommand.QueuePurge c -> {
+                out.writeShort(c.ticket());
+                out.writeShortstr(c.queue());
+                out.writeBits(c.noWait());
+            }
+            case AmqpCommand.QueuePurgeOk c -> out.writeUnsignedInt(c.messageCount());
+            case AmqpCommand.QueueDelete c -> {
+                out.writeShort(c.ticket());
+                out.writeShortstr(c.queue());
+                out.writeBits(c.ifUnused(), c.ifEmpty(), c.noWait());
+            }
+            case AmqpCommand.QueueDeleteOk c -> out.writeUnsignedInt(c.messageCount());
+            case AmqpCommand.BasicQos c -> {
+                out.writeUnsignedInt(c.prefetchSize());
+                out.writeShort(c.prefetchCount());
+                out.writeBits(c.global());
+            }
+            case AmqpCommand.BasicQosOk ignored -> {
+                // No arguments.
+            }
+            case AmqpCommand.BasicConsume c -> {
+                out.writeShort(c.ticket());
+                out.writeShortstr(c.queue());
+                out.writeShortstr(c.consumerTag());
+                out.writeBits(c.noLocal(), c.noAck(), c.exclusive(), c.noWait());
+                out.writeTable(c.arguments());
+            }
+            case AmqpCommand.BasicConsumeOk c -> out.writeShortstr(c.consumerTag());
+            case AmqpCommand.BasicCancel c -> {
+                out.writeShortstr(c.consumerTag());
+                out.writeBits(c.noWait());
+            }
+            case AmqpCommand.BasicCancelOk c -> out.writeShortstr(c.consumerTag());
+            case AmqpCommand.BasicPublish c -> {
+                out.writeShort(c.ticket());
+                out.writeShortstr(c.exchange());
+                out.writeShortstr(c.routingKey());
+                out.writeBits(c.mandatory(), c.immediate());
+            }
+            case AmqpCommand.BasicReturn c -> {
+                out.writeShort(c.replyCode());
+                out.writeShortstr(c.replyText());
+                out.writeShortstr(c.exchange());
+                out.writeShortstr(c.routingKey());
+            }
+            case AmqpCommand.BasicDeliver c -> {
+                out.writeShortstr(c.consumerTag());
+                out.writeLong(c.deliveryTag());
+                out.writeBits(c.redelivered());
+                out.writeShortstr(c.exchange());
+                out.writeShortstr(c.routingKey());
+            }
+            case AmqpCommand.BasicGet c -> {
+                out.writeShort(c.ticket());
+                out.writeShortstr(c.queue());
+                out.writeBits(c.noAck());
+            }
+            case AmqpCommand.BasicGetOk c -> {
+                out.writeLong(c.deliveryTag());
+                out.writeBits(c.redelivered());
+                out.writeShortstr(c.exchange());
+                out.writeShortstr(c.routingKey());
+                out.writeUnsignedInt(c.messageCount());
+            }
+            case AmqpCommand.BasicGetEmpty c -> out.writeShortstr(c.clusterId());
+            case AmqpCommand.BasicAck c -> {
+                out.writeLong(c.deliveryTag());
+                out.writeBits(c.multiple());
+            }
+            case AmqpCommand.BasicReject c -> {
+                out.writeLong(c.deliveryTag());
+                out.writeBits(c.requeue());
+            }
+            case AmqpCommand.BasicNack c -> {
+                out.writeLong(c.deliveryTag());
+                out.writeBits(c.multiple(), c.requeue());
+            }
+            case AmqpCommand.ExchangeDeclare c -> {
+                out.writeShort(c.ticket());
+                out.writeShortstr(c.exchange());
+                out.writeShortstr(c.type());
+                out.writeBits(c.passive(), c.durable(), c.autoDelete(), c.internal(), c.noWait());
+                out.writeTable(c.arguments());
+            }
         }
         return new AmqpFrame(AmqpFrameType.METHOD, command.channel(), out.toByteArray());
     }
@@ -107,7 +202,7 @@ public final class AmqpCommandCodec {
             throw AmqpProtocolException.commandInvalid(
                     method.amqpName() + " must use connection channel 0", method.classId(), method.methodId());
         }
-        if (method.classId() == AmqpMethod.CHANNEL_OPEN.classId() && frame.channel() == 0) {
+        if (method.classId() != AmqpMethod.CONNECTION_START.classId() && frame.channel() == 0) {
             throw AmqpProtocolException.commandInvalid(
                     method.amqpName() + " must use a nonzero channel", method.classId(), method.methodId());
         }
@@ -136,8 +231,94 @@ public final class AmqpCommandCodec {
                         frame.channel(), in.readUnsignedShort(), in.readShortstr(),
                         in.readUnsignedShort(), in.readUnsignedShort());
                 case CHANNEL_CLOSE_OK -> new AmqpCommand.ChannelCloseOk(frame.channel());
+                case QUEUE_DECLARE -> {
+                    int ticket = in.readUnsignedShort();
+                    String queue = in.readShortstr();
+                    int bits = in.readBits(5);
+                    yield new AmqpCommand.QueueDeclare(frame.channel(), ticket, queue,
+                            bit(bits, 0), bit(bits, 1), bit(bits, 2), bit(bits, 3), bit(bits, 4),
+                            in.readTable());
+                }
+                case QUEUE_DECLARE_OK -> new AmqpCommand.QueueDeclareOk(frame.channel(),
+                        in.readShortstr(), in.readUnsignedInt(), in.readUnsignedInt());
+                case QUEUE_PURGE -> {
+                    int ticket = in.readUnsignedShort();
+                    String queue = in.readShortstr();
+                    yield new AmqpCommand.QueuePurge(frame.channel(), ticket, queue, bit(in.readBits(1), 0));
+                }
+                case QUEUE_PURGE_OK -> new AmqpCommand.QueuePurgeOk(frame.channel(), in.readUnsignedInt());
+                case QUEUE_DELETE -> {
+                    int ticket = in.readUnsignedShort();
+                    String queue = in.readShortstr();
+                    int bits = in.readBits(3);
+                    yield new AmqpCommand.QueueDelete(frame.channel(), ticket, queue,
+                            bit(bits, 0), bit(bits, 1), bit(bits, 2));
+                }
+                case QUEUE_DELETE_OK -> new AmqpCommand.QueueDeleteOk(frame.channel(), in.readUnsignedInt());
+                case BASIC_QOS -> {
+                    long prefetchSize = in.readUnsignedInt();
+                    int prefetchCount = in.readUnsignedShort();
+                    yield new AmqpCommand.BasicQos(frame.channel(), prefetchSize, prefetchCount,
+                            bit(in.readBits(1), 0));
+                }
+                case BASIC_QOS_OK -> new AmqpCommand.BasicQosOk(frame.channel());
+                case BASIC_CONSUME -> {
+                    int ticket = in.readUnsignedShort();
+                    String queue = in.readShortstr();
+                    String consumerTag = in.readShortstr();
+                    int bits = in.readBits(4);
+                    yield new AmqpCommand.BasicConsume(frame.channel(), ticket, queue, consumerTag,
+                            bit(bits, 0), bit(bits, 1), bit(bits, 2), bit(bits, 3), in.readTable());
+                }
+                case BASIC_CONSUME_OK -> new AmqpCommand.BasicConsumeOk(frame.channel(), in.readShortstr());
+                case BASIC_CANCEL -> {
+                    String consumerTag = in.readShortstr();
+                    yield new AmqpCommand.BasicCancel(frame.channel(), consumerTag,
+                            bit(in.readBits(1), 0));
+                }
+                case BASIC_CANCEL_OK -> new AmqpCommand.BasicCancelOk(frame.channel(), in.readShortstr());
+                case BASIC_PUBLISH -> {
+                    int ticket = in.readUnsignedShort();
+                    String exchange = in.readShortstr();
+                    String routingKey = in.readShortstr();
+                    int bits = in.readBits(2);
+                    yield new AmqpCommand.BasicPublish(frame.channel(), ticket, exchange, routingKey,
+                            bit(bits, 0), bit(bits, 1));
+                }
+                case BASIC_RETURN -> new AmqpCommand.BasicReturn(frame.channel(), in.readUnsignedShort(),
+                        in.readShortstr(), in.readShortstr(), in.readShortstr());
+                case BASIC_DELIVER -> new AmqpCommand.BasicDeliver(frame.channel(), in.readShortstr(),
+                        in.readLong(), bit(in.readBits(1), 0), in.readShortstr(), in.readShortstr());
+                case BASIC_GET -> {
+                    int ticket = in.readUnsignedShort();
+                    String queue = in.readShortstr();
+                    yield new AmqpCommand.BasicGet(frame.channel(), ticket, queue,
+                            bit(in.readBits(1), 0));
+                }
+                case BASIC_GET_OK -> new AmqpCommand.BasicGetOk(frame.channel(), in.readLong(),
+                        bit(in.readBits(1), 0), in.readShortstr(), in.readShortstr(), in.readUnsignedInt());
+                case BASIC_GET_EMPTY -> new AmqpCommand.BasicGetEmpty(frame.channel(), in.readShortstr());
+                case BASIC_ACK -> new AmqpCommand.BasicAck(frame.channel(), in.readLong(),
+                        bit(in.readBits(1), 0));
+                case BASIC_REJECT -> new AmqpCommand.BasicReject(frame.channel(), in.readLong(),
+                        bit(in.readBits(1), 0));
+                case BASIC_NACK -> {
+                    long deliveryTag = in.readLong();
+                    int bits = in.readBits(2);
+                    yield new AmqpCommand.BasicNack(frame.channel(), deliveryTag,
+                            bit(bits, 0), bit(bits, 1));
+                }
+                case EXCHANGE_DECLARE -> {
+                    int ticket = in.readUnsignedShort();
+                    String exchange = in.readShortstr();
+                    String type = in.readShortstr();
+                    int bits = in.readBits(5);
+                    yield new AmqpCommand.ExchangeDeclare(frame.channel(), ticket, exchange, type,
+                            bit(bits, 0), bit(bits, 1), bit(bits, 2), bit(bits, 3), bit(bits, 4),
+                            in.readTable());
+                }
                 default -> throw AmqpProtocolException.notImplemented(
-                        method.amqpName() + " is not implemented by the T02 server", classId, methodId);
+                        method.amqpName() + " is not implemented by the T03 server", classId, methodId);
             };
             in.requireFullyConsumed(method.amqpName());
             return command;
@@ -183,6 +364,20 @@ public final class AmqpCommandCodec {
             }
             writeOctet(utf8.length);
             writeBytes(utf8);
+        }
+
+        /** AMQP bit fields are packed least-significant bit first and padded with zeroes. */
+        void writeBits(boolean... bits) {
+            if (bits.length < 1 || bits.length > 8) {
+                throw new IllegalArgumentException("invalid AMQP bit-field width: " + bits.length);
+            }
+            int packed = 0;
+            for (int index = 0; index < bits.length; index++) {
+                if (bits[index]) {
+                    packed |= 1 << index;
+                }
+            }
+            writeOctet(packed);
         }
 
         void writeLongstr(String value) {
@@ -326,12 +521,20 @@ public final class AmqpCommandCodec {
         }
 
         boolean readSingleBit() {
+            return bit(readBits(1), 0);
+        }
+
+        int readBits(int count) {
+            if (count < 1 || count > 8) {
+                throw new IllegalArgumentException("invalid AMQP bit-field width: " + count);
+            }
             int packed = readOctet();
-            if ((packed & 0xFE) != 0) {
+            int paddingMask = 0xFF & ~((1 << count) - 1);
+            if ((packed & paddingMask) != 0) {
                 throw new IllegalArgumentException("reserved bit padding must be zero, got 0x"
                         + Integer.toHexString(packed));
             }
-            return (packed & 1) != 0;
+            return packed;
         }
 
         Map<String, Object> readTable() {
@@ -384,6 +587,10 @@ public final class AmqpCommandCodec {
                         "unexpected trailing bytes after " + methodName + ": " + remaining());
             }
         }
+    }
+
+    private static boolean bit(int packed, int index) {
+        return (packed & (1 << index)) != 0;
     }
 
     private static void requireFieldTableDepth(int depth) {
