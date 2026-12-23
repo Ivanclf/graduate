@@ -820,6 +820,133 @@ class AmqpQueueMessagingHandlerTest {
     }
 
     @Test
+    void globalQosRotationContinuesAfterACanceledConsumersOldUnackedAreSettled() {
+        withChannel(channel -> {
+            for (String name : new String[]{"stale-qx", "fair-q1", "fair-q2"}) {
+                send(channel, new QueueDeclare(
+                        1, 0, name, false, false, false, false, false, Map.of()));
+                expect(channel, QueueDeclareOk.class);
+            }
+            for (int index = 1; index <= 3; index++) {
+                publish(channel, "stale-qx", "x" + index, basicHeader(2, new byte[]{0, 0}));
+                publish(channel, "fair-q1", "a" + index, basicHeader(2, new byte[]{0, 0}));
+            }
+            publish(channel, "fair-q2", "b1", basicHeader(2, new byte[]{0, 0}));
+
+            send(channel, new BasicQos(1, 0, 3, true));
+            expect(channel, BasicQosOk.class);
+            send(channel, new BasicConsume(1, 0, "stale-qx", "cX",
+                    false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            for (int tag = 1; tag <= 3; tag++) {
+                assertDelivery(channel, "cX", tag, false, "stale-qx",
+                        bytes("x" + tag));
+            }
+            send(channel, new BasicConsume(1, 0, "fair-q1", "c1",
+                    false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            send(channel, new BasicConsume(1, 0, "fair-q2", "c2",
+                    false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            assertNull(channel.readOutbound(), "the old unacked deliveries keep the window full");
+
+            send(channel, new BasicCancel(1, "cX", false));
+            expect(channel, BasicCancelOk.class);
+            send(channel, new BasicAck(1, 1, false));
+            assertDelivery(channel, "c1", 4, false, "fair-q1", bytes("a1"));
+            send(channel, new BasicAck(1, 2, false));
+            assertDelivery(channel, "c2", 5, false, "fair-q2", bytes("b1"));
+            send(channel, new BasicAck(1, 3, false));
+            assertDelivery(channel, "c1", 6, false, "fair-q1", bytes("a2"));
+            assertNull(channel.readOutbound());
+        });
+    }
+
+    @Test
+    void globalQosRotationContinuesAfterADeletedQueuesOldUnackedAreSettled() {
+        withChannel(channel -> {
+            for (String name : new String[]{"deleted-qx", "deleted-fair-q1", "deleted-fair-q2"}) {
+                send(channel, new QueueDeclare(
+                        1, 0, name, false, false, false, false, false, Map.of()));
+                expect(channel, QueueDeclareOk.class);
+            }
+            for (int index = 1; index <= 3; index++) {
+                publish(channel, "deleted-qx", "x" + index, basicHeader(2, new byte[]{0, 0}));
+                publish(channel, "deleted-fair-q1", "a" + index, basicHeader(2, new byte[]{0, 0}));
+            }
+            publish(channel, "deleted-fair-q2", "b1", basicHeader(2, new byte[]{0, 0}));
+
+            send(channel, new BasicQos(1, 0, 3, true));
+            expect(channel, BasicQosOk.class);
+            send(channel, new BasicConsume(1, 0, "deleted-qx", "cX",
+                    false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            for (int tag = 1; tag <= 3; tag++) {
+                assertDelivery(channel, "cX", tag, false, "deleted-qx",
+                        bytes("x" + tag));
+            }
+            send(channel, new BasicConsume(1, 0, "deleted-fair-q1", "c1",
+                    false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            send(channel, new BasicConsume(1, 0, "deleted-fair-q2", "c2",
+                    false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            assertNull(channel.readOutbound(), "the old unacked deliveries keep the window full");
+
+            send(channel, new QueueDelete(1, 0, "deleted-qx", false, false, false));
+            assertEquals(new BasicCancel(1, "cX", true), expect(channel, BasicCancel.class));
+            assertEquals(new QueueDeleteOk(1, 0), expect(channel, QueueDeleteOk.class));
+            send(channel, new BasicAck(1, 1, false));
+            assertDelivery(channel, "c1", 4, false, "deleted-fair-q1", bytes("a1"));
+            send(channel, new BasicAck(1, 2, false));
+            assertDelivery(channel, "c2", 5, false, "deleted-fair-q2", bytes("b1"));
+            send(channel, new BasicAck(1, 3, false));
+            assertDelivery(channel, "c1", 6, false, "deleted-fair-q1", bytes("a2"));
+            assertNull(channel.readOutbound());
+        });
+    }
+
+    @Test
+    void noAckDeliveriesDoNotAdvanceTheSharedQosRotationCursor() {
+        withChannel(channel -> {
+            for (String name : new String[]{"manual-q1", "manual-q2", "noack-q"}) {
+                send(channel, new QueueDeclare(
+                        1, 0, name, false, false, false, false, false, Map.of()));
+                expect(channel, QueueDeclareOk.class);
+            }
+            for (int index = 1; index <= 3; index++) {
+                publish(channel, "manual-q1", "a" + index, basicHeader(2, new byte[]{0, 0}));
+            }
+            publish(channel, "manual-q2", "b1", basicHeader(2, new byte[]{0, 0}));
+
+            send(channel, new BasicQos(1, 0, 1, true));
+            expect(channel, BasicQosOk.class);
+            send(channel, new BasicConsume(1, 0, "manual-q1", "c1",
+                    false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            assertDelivery(channel, "c1", 1, false, "manual-q1", bytes("a1"));
+            send(channel, new BasicConsume(1, 0, "manual-q2", "c2",
+                    false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            send(channel, new BasicConsume(1, 0, "noack-q", "cN",
+                    false, true, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            assertNull(channel.readOutbound(), "the global one-message window is already occupied");
+
+            publish(channel, "noack-q", "n1", basicHeader(2, new byte[]{0, 0}));
+            assertDelivery(channel, "cN", 2, false, "noack-q", bytes("n1"));
+            send(channel, new BasicAck(1, 1, false));
+            assertDelivery(channel, "c2", 3, false, "manual-q2", bytes("b1"));
+
+            publish(channel, "noack-q", "n2", basicHeader(2, new byte[]{0, 0}));
+            assertDelivery(channel, "cN", 4, false, "noack-q", bytes("n2"));
+            send(channel, new BasicAck(1, 3, false));
+            assertDelivery(channel, "c1", 5, false, "manual-q1", bytes("a2"));
+            assertNull(channel.readOutbound());
+        });
+    }
+
+    @Test
     void closingChannelAnswersASimultaneousPeerCloseWithCloseOk() {
         EmbeddedChannel channel = openConnection();
         try {

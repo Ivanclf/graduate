@@ -103,6 +103,8 @@ final class AmqpBroker {
         private int defaultConsumerPrefetch;
         private int globalPrefetch;
         private int globalOutstanding;
+        /** Most recent consumer queue served by the channel-wide window. */
+        private QueueState lastGlobalDeliveryQueue;
         private boolean closing;
         private boolean released;
         private PendingPublish pending;
@@ -652,8 +654,14 @@ final class AmqpBroker {
         if (queues.isEmpty()) {
             return;
         }
-        int anchor = queues.indexOf(settled.get(settled.size() - 1).queue);
-        int start = anchor < 0 ? 0 : (anchor + 1) % queues.size();
+        // Remember where the last shared-window delivery went. The settled delivery may
+        // belong to a queue that no longer has a consumer (cancelled consumer or deleted
+        // queue); anchoring on it would reset every settlement to the first queue.
+        int cursor = queues.indexOf(session.lastGlobalDeliveryQueue);
+        if (cursor < 0) {
+            cursor = queues.indexOf(settled.get(settled.size() - 1).queue);
+        }
+        int start = cursor < 0 ? 0 : (cursor + 1) % queues.size();
         while (session.globalOutstanding < session.globalPrefetch) {
             boolean delivered = false;
             for (int offset = 0; offset < queues.size(); offset++) {
@@ -703,6 +711,9 @@ final class AmqpBroker {
         }
         Message message = queue.ready.removeFirst();
         deliver(chosen, message);
+        if (!chosen.noAck && chosen.channel.globalPrefetch > 0) {
+            chosen.channel.lastGlobalDeliveryQueue = queue;
+        }
         return true;
     }
 
