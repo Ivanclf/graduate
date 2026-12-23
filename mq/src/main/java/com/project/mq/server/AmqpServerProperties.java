@@ -1,0 +1,161 @@
+package com.project.mq.server;
+
+import com.project.mq.protocol.AmqpConstants;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Objects;
+
+/**
+ * Configuration for the local AMQP server. Defaults are the standard AMQP port and the
+ * RabbitMQ tune defaults recorded in {@code doc/amqp.md}; every value can be overridden
+ * with {@code mq.amqp.*} Spring properties or application arguments. The handshake
+ * deadline and connection limit bound resources held by pre-auth connections.
+ */
+@ConfigurationProperties(prefix = "mq.amqp")
+public class AmqpServerProperties {
+
+    private String host = "127.0.0.1";
+    private int port = 5672;
+    private int channelMax = 2047;
+    private int frameMax = AmqpConstants.DEFAULT_FRAME_MAX;
+    private int heartbeat = 60;
+    private Duration handshakeTimeout = Duration.ofSeconds(10);
+    private int maxConnections = 1024;
+    private String username = "guest";
+    private String password = "guest";
+    private String virtualHost = "/";
+
+    public String getHost() {
+        return host;
+    }
+
+    public void setHost(String host) {
+        this.host = host;
+    }
+
+    public int getPort() {
+        return port;
+    }
+
+    public void setPort(int port) {
+        this.port = port;
+    }
+
+    public int getChannelMax() {
+        return channelMax;
+    }
+
+    public void setChannelMax(int channelMax) {
+        this.channelMax = channelMax;
+    }
+
+    public int getFrameMax() {
+        return frameMax;
+    }
+
+    public void setFrameMax(int frameMax) {
+        this.frameMax = frameMax;
+    }
+
+    public int getHeartbeat() {
+        return heartbeat;
+    }
+
+    public void setHeartbeat(int heartbeat) {
+        this.heartbeat = heartbeat;
+    }
+
+    public Duration getHandshakeTimeout() {
+        return handshakeTimeout;
+    }
+
+    public void setHandshakeTimeout(Duration handshakeTimeout) {
+        this.handshakeTimeout = handshakeTimeout;
+    }
+
+    public int getMaxConnections() {
+        return maxConnections;
+    }
+
+    public void setMaxConnections(int maxConnections) {
+        this.maxConnections = maxConnections;
+    }
+
+    public String getUsername() {
+        return username;
+    }
+
+    public void setUsername(String username) {
+        this.username = username;
+    }
+
+    public String getPassword() {
+        return password;
+    }
+
+    public void setPassword(String password) {
+        this.password = password;
+    }
+
+    public String getVirtualHost() {
+        return virtualHost;
+    }
+
+    public void setVirtualHost(String virtualHost) {
+        this.virtualHost = virtualHost;
+    }
+
+    /** Fail early on values that cannot form a valid tune proposal or listen address. */
+    void validate() {
+        Objects.requireNonNull(host, "host");
+        if (host.isBlank()) {
+            throw new IllegalArgumentException("mq.amqp.host must not be blank");
+        }
+        if (port < 0 || port > 65_535) {
+            throw new IllegalArgumentException("mq.amqp.port must be in [0, 65535], got " + port);
+        }
+        if (channelMax < 1 || channelMax > 65_535) {
+            throw new IllegalArgumentException("mq.amqp.channel-max must be in [1, 65535], got " + channelMax);
+        }
+        if (frameMax < AmqpConstants.FRAME_MIN_SIZE) {
+            throw new IllegalArgumentException("mq.amqp.frame-max must be at least frame-min-size "
+                    + AmqpConstants.FRAME_MIN_SIZE + ", got " + frameMax);
+        }
+        if (heartbeat < 0 || heartbeat > 65_535) {
+            throw new IllegalArgumentException("mq.amqp.heartbeat must be in [0, 65535], got " + heartbeat);
+        }
+        Objects.requireNonNull(handshakeTimeout, "handshakeTimeout");
+        if (handshakeTimeout.isZero() || handshakeTimeout.isNegative()) {
+            throw new IllegalArgumentException(
+                    "mq.amqp.handshake-timeout must be positive, got " + handshakeTimeout);
+        }
+        try {
+            handshakeTimeout.toNanos();
+        } catch (ArithmeticException tooLarge) {
+            throw new IllegalArgumentException(
+                    "mq.amqp.handshake-timeout is too large to schedule: " + handshakeTimeout, tooLarge);
+        }
+        if (maxConnections < 1) {
+            throw new IllegalArgumentException(
+                    "mq.amqp.max-connections must be at least 1, got " + maxConnections);
+        }
+        Objects.requireNonNull(username, "username");
+        Objects.requireNonNull(password, "password");
+        if (username.isBlank()) {
+            throw new IllegalArgumentException("mq.amqp.username must not be blank");
+        }
+        if (username.getBytes(StandardCharsets.UTF_8).length > 255
+                || password.getBytes(StandardCharsets.UTF_8).length > 255) {
+            throw new IllegalArgumentException("PLAIN credentials cannot exceed 255 UTF-8 bytes each");
+        }
+        Objects.requireNonNull(virtualHost, "virtualHost");
+        if (virtualHost.isEmpty()) {
+            throw new IllegalArgumentException("mq.amqp.virtual-host must not be empty");
+        }
+        if (virtualHost.getBytes(StandardCharsets.UTF_8).length > 255) {
+            throw new IllegalArgumentException("mq.amqp.virtual-host exceeds the 255-byte shortstr limit");
+        }
+    }
+}

@@ -45,6 +45,12 @@
             <artifactId>netty-codec-base</artifactId>
             <version>${netty.version}</version>
         </dependency>
+        <!-- T02 服务端在运行时选择 epoll；显式加入同版本的 Java 传输类以便编译。 -->
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-transport-classes-epoll</artifactId>
+            <version>${netty.version}</version>
+        </dependency>
         <dependency>
             <groupId>io.netty</groupId>
             <artifactId>netty-transport-native-epoll</artifactId>

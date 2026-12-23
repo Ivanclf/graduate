@@ -21,6 +21,17 @@ public final class AmqpConstants {
     public static final int REPLY_FRAME_ERROR = 501;
     public static final String REPLY_FRAME_ERROR_NAME = "FRAME-ERROR";
 
+    public static final int REPLY_SUCCESS = 200;
+    public static final int REPLY_CONNECTION_FORCED = 320;
+    public static final int REPLY_ACCESS_REFUSED = 403;
+    public static final int REPLY_SYNTAX_ERROR = 502;
+    public static final int REPLY_COMMAND_INVALID = 503;
+    public static final int REPLY_CHANNEL_ERROR = 504;
+    public static final int REPLY_UNEXPECTED_FRAME = 505;
+    public static final int REPLY_NOT_ALLOWED = 530;
+    public static final int REPLY_NOT_IMPLEMENTED = 540;
+    public static final int REPLY_INTERNAL_ERROR = 541;
+
     /** type(1) + channel(2) + size(4). */
     public static final int FRAME_HEADER_SIZE = 7;
     /** frame header(7) + frame-end(1). */
@@ -28,6 +39,13 @@ public final class AmqpConstants {
 
     /** Largest channel number representable by the unsigned short channel field. */
     public static final int MAX_CHANNEL_ID = 0xFFFF;
+
+    /**
+     * Local parser/resource limit, not an AMQP wire constant: maximum number of nested
+     * field tables accepted below one top-level table. AMQP permits recursive 'F' values
+     * but a frame-size limit alone does not bound recursion depth.
+     */
+    public static final int MAX_FIELD_TABLE_NESTING_DEPTH = 32;
 
     /** RabbitMQ's documented initial frame-max; a later tune negotiation supplies the real limit. */
     public static final int DEFAULT_FRAME_MAX = 131_072;
