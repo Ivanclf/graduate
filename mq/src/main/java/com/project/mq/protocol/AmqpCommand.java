@@ -19,7 +19,10 @@ public sealed interface AmqpCommand {
 
     AmqpMethod method();
 
-    int channel();
+    /** Connection-class commands use channel 0; channel-scoped records override this accessor. */
+    default int channel() {
+        return 0;
+    }
 
     record ConnectionStart(int versionMajor, int versionMinor,
                            Map<String, Object> serverProperties,
@@ -35,11 +38,6 @@ public sealed interface AmqpCommand {
         @Override
         public AmqpMethod method() {
             return AmqpMethod.CONNECTION_START;
-        }
-
-        @Override
-        public int channel() {
-            return 0;
         }
     }
 
@@ -60,11 +58,6 @@ public sealed interface AmqpCommand {
         @Override
         public AmqpMethod method() {
             return AmqpMethod.CONNECTION_START_OK;
-        }
-
-        @Override
-        public int channel() {
-            return 0;
         }
 
         @Override
@@ -102,11 +95,6 @@ public sealed interface AmqpCommand {
         public AmqpMethod method() {
             return AmqpMethod.CONNECTION_TUNE;
         }
-
-        @Override
-        public int channel() {
-            return 0;
-        }
     }
 
     record ConnectionTuneOk(int channelMax, long frameMax, int heartbeat) implements AmqpCommand {
@@ -119,11 +107,6 @@ public sealed interface AmqpCommand {
         @Override
         public AmqpMethod method() {
             return AmqpMethod.CONNECTION_TUNE_OK;
-        }
-
-        @Override
-        public int channel() {
-            return 0;
         }
     }
 
@@ -138,11 +121,6 @@ public sealed interface AmqpCommand {
         public AmqpMethod method() {
             return AmqpMethod.CONNECTION_OPEN;
         }
-
-        @Override
-        public int channel() {
-            return 0;
-        }
     }
 
     record ConnectionOpenOk(String knownHosts) implements AmqpCommand {
@@ -153,11 +131,6 @@ public sealed interface AmqpCommand {
         @Override
         public AmqpMethod method() {
             return AmqpMethod.CONNECTION_OPEN_OK;
-        }
-
-        @Override
-        public int channel() {
-            return 0;
         }
     }
 
@@ -174,22 +147,12 @@ public sealed interface AmqpCommand {
         public AmqpMethod method() {
             return AmqpMethod.CONNECTION_CLOSE;
         }
-
-        @Override
-        public int channel() {
-            return 0;
-        }
     }
 
     record ConnectionCloseOk() implements AmqpCommand {
         @Override
         public AmqpMethod method() {
             return AmqpMethod.CONNECTION_CLOSE_OK;
-        }
-
-        @Override
-        public int channel() {
-            return 0;
         }
     }
 

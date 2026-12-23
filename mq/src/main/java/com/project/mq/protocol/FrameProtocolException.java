@@ -1,10 +1,6 @@
 package com.project.mq.protocol;
 
 import java.io.Serial;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -53,28 +49,7 @@ public final class FrameProtocolException extends RuntimeException {
      * that the offending method is unknown, which is the case for a framing error.
      */
     public AmqpFrame toConnectionCloseFrame() {
-        byte[] text = utf8Shortstr(replyText);
-        ByteBuffer payload = ByteBuffer.allocate(4 + 2 + 1 + text.length + 2 + 2)
-                .order(ByteOrder.BIG_ENDIAN);
-        payload.putShort((short) AmqpMethod.CONNECTION_CLOSE.classId());
-        payload.putShort((short) AmqpMethod.CONNECTION_CLOSE.methodId());
-        payload.putShort((short) replyCode);
-        payload.put((byte) text.length);
-        payload.put(text);
-        payload.putShort((short) 0);
-        payload.putShort((short) 0);
-        return new AmqpFrame(AmqpFrameType.METHOD, 0, payload.array());
-    }
-
-    private static byte[] utf8Shortstr(String text) {
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length <= 255) {
-            return bytes;
-        }
-        int end = 255;
-        while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
-            end--;
-        }
-        return Arrays.copyOf(bytes, end);
+        return AmqpCommandCodec.encode(new AmqpCommand.ConnectionClose(
+                replyCode, AmqpCommandCodec.fitShortstr(replyText), 0, 0));
     }
 }

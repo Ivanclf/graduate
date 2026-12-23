@@ -1,8 +1,6 @@
 package com.project.mq.protocol;
 
 import java.io.Serial;
-import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -28,7 +26,8 @@ public final class AmqpChannelException extends RuntimeException {
         this.channel = unsignedShort(channel, "channel");
         this.replyCode = replyCode;
         this.replyName = Objects.requireNonNull(replyName, "replyName");
-        this.replyText = fitShortstr(replyName + " - " + Objects.requireNonNull(detail, "detail"));
+        this.replyText = AmqpCommandCodec.fitShortstr(
+                replyName + " - " + Objects.requireNonNull(detail, "detail"));
         this.classId = unsignedShort(classId, "classId");
         this.methodId = unsignedShort(methodId, "methodId");
     }
@@ -77,11 +76,6 @@ public final class AmqpChannelException extends RuntimeException {
         return methodId;
     }
 
-    public AmqpFrame toChannelCloseFrame() {
-        return AmqpCommandCodec.encode(new AmqpCommand.ChannelClose(
-                channel, replyCode, replyText, classId, methodId));
-    }
-
     @Override
     public String getMessage() {
         return replyName + " (" + replyCode + "): " + replyText;
@@ -92,17 +86,5 @@ public final class AmqpChannelException extends RuntimeException {
             throw new IllegalArgumentException(name + " must be an unsigned short, got " + value);
         }
         return value;
-    }
-
-    private static String fitShortstr(String text) {
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length <= 255) {
-            return text;
-        }
-        int end = 255;
-        while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
-            end--;
-        }
-        return new String(Arrays.copyOf(bytes, end), StandardCharsets.UTF_8);
     }
 }

@@ -3,6 +3,7 @@ package com.project.mq.protocol;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -443,6 +444,14 @@ class AmqpCommandCodecTest {
         assertEquals(error.replyText(), close.replyText());
         assertEquals(10, close.classId());
         assertEquals(11, close.methodId());
+    }
+
+    @Test
+    void shortstrReplyClippingDoesNotSplitAMultibyteCodePoint() {
+        String fitted = AmqpCommandCodec.fitShortstr("a" + "错".repeat(100));
+
+        assertEquals("a" + "错".repeat(84), fitted);
+        assertEquals(253, fitted.getBytes(StandardCharsets.UTF_8).length);
     }
 
     @Test

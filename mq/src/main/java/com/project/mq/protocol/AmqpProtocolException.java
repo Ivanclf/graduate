@@ -1,8 +1,6 @@
 package com.project.mq.protocol;
 
 import java.io.Serial;
-import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -30,7 +28,8 @@ public final class AmqpProtocolException extends RuntimeException {
         super(replyName + " (" + replyCode + "): " + detail);
         this.replyCode = replyCode;
         this.replyName = Objects.requireNonNull(replyName, "replyName");
-        this.replyText = fitShortstr(replyName + " - " + Objects.requireNonNull(detail, "detail"));
+        this.replyText = AmqpCommandCodec.fitShortstr(
+                replyName + " - " + Objects.requireNonNull(detail, "detail"));
         this.classId = unsignedShort(classId, "classId");
         this.methodId = unsignedShort(methodId, "methodId");
     }
@@ -81,11 +80,6 @@ public final class AmqpProtocolException extends RuntimeException {
                 "NOT-IMPLEMENTED", detail, classId, methodId);
     }
 
-    public static AmqpProtocolException connectionForced(String detail) {
-        return new AmqpProtocolException(AmqpConstants.REPLY_CONNECTION_FORCED,
-                "CONNECTION-FORCED", detail, 0, 0);
-    }
-
     public static AmqpProtocolException internalError(String detail) {
         return new AmqpProtocolException(AmqpConstants.REPLY_INTERNAL_ERROR,
                 "INTERNAL-ERROR", detail, 0, 0);
@@ -122,17 +116,5 @@ public final class AmqpProtocolException extends RuntimeException {
             throw new IllegalArgumentException(name + " must be an unsigned short, got " + value);
         }
         return value;
-    }
-
-    private static String fitShortstr(String text) {
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length <= 255) {
-            return text;
-        }
-        int end = 255;
-        while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
-            end--;
-        }
-        return new String(Arrays.copyOf(bytes, end), StandardCharsets.UTF_8);
     }
 }

@@ -100,14 +100,19 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
     @Override
     public void channelInactive(ChannelHandlerContext context) {
+        releaseConnection(State.CLOSED);
+        LOG.debug("connection={} inactive", connectionId);
+        context.fireChannelInactive();
+    }
+
+    /** Common terminal cleanup; callers decide whether to send close-ok or schedule a timeout. */
+    private void releaseConnection(State nextState) {
         cancelHeartbeat();
         cancelHandshakeTimeout();
         cancelCloseOkTimeout();
         broker.connectionClosed(connectionId);
         channels.clear();
-        state = State.CLOSED;
-        LOG.debug("connection={} inactive", connectionId);
-        context.fireChannelInactive();
+        state = nextState;
     }
 
     @Override
@@ -459,12 +464,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private void handleConnectionClose(ChannelHandlerContext context, AmqpCommand.ConnectionClose close) {
         LOG.debug("connection={} RECV connection.close reply-code={} reply-text=\"{}\"",
                 connectionId, close.replyCode(), close.replyText());
-        cancelHeartbeat();
-        cancelHandshakeTimeout();
-        cancelCloseOkTimeout();
-        broker.connectionClosed(connectionId);
-        channels.clear();
-        state = State.CLOSED;
+        releaseConnection(State.CLOSED);
         send(context, new AmqpCommand.ConnectionCloseOk()).addListener(ChannelFutureListener.CLOSE);
     }
 
@@ -607,12 +607,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
         LOG.warn("connection={} protocol error {} ({}): {}", connectionId,
                 error.replyName(), error.replyCode(), error.getMessage());
-        cancelHeartbeat();
-        cancelHandshakeTimeout();
-        cancelCloseOkTimeout();
-        broker.connectionClosed(connectionId);
-        channels.clear();
-        state = State.CLOSING;
+        releaseConnection(State.CLOSING);
         send(context, new AmqpCommand.ConnectionClose(
                 error.replyCode(), error.replyText(), error.classId(), error.methodId()));
         closeOkTimeout = context.executor().schedule(() -> {
@@ -627,13 +622,8 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             return;
         }
         LOG.warn("connection={} frame protocol error: {}", connectionId, error.getMessage());
-        cancelHeartbeat();
-        cancelHandshakeTimeout();
-        cancelCloseOkTimeout();
-        broker.connectionClosed(connectionId);
-        channels.clear();
         State previous = state;
-        state = State.CLOSED;
+        releaseConnection(State.CLOSED);
         if (previous == State.CLOSING) {
             context.close();
             return;

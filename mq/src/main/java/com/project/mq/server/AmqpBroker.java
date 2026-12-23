@@ -115,10 +115,6 @@ final class AmqpBroker {
             this.sink = sink;
         }
 
-        long connectionId() {
-            return connectionId;
-        }
-
         int number() {
             return channel;
         }
@@ -452,9 +448,7 @@ final class AmqpBroker {
         }
         if (consumer != null) {
             autoDeleteIfNeeded(consumer.queue);
-            Set<QueueState> affected = new LinkedHashSet<>();
-            affected.add(consumer.queue);
-            pumpAffected(affected);
+            pump(consumer.queue);
         }
     }
 
@@ -602,29 +596,23 @@ final class AmqpBroker {
     }
 
     synchronized void ack(ChannelSession session, BasicAck command) {
-        List<Unacked> selected = selectUnacked(session, command.deliveryTag(), command.multiple(),
-                command.method());
-        Set<QueueState> affected = new LinkedHashSet<>();
-        removeUnacked(session, selected, affected);
-        pumpAfterSettlement(session, selected, affected);
+        settle(session, command.deliveryTag(), command.multiple(), false, command.method());
     }
 
     synchronized void nack(ChannelSession session, BasicNack command) {
-        List<Unacked> selected = selectUnacked(session, command.deliveryTag(), command.multiple(),
-                command.method());
-        Set<QueueState> affected = new LinkedHashSet<>();
-        removeUnacked(session, selected, affected);
-        if (command.requeue()) {
-            requeue(selected, affected);
-        }
-        pumpAfterSettlement(session, selected, affected);
+        settle(session, command.deliveryTag(), command.multiple(), command.requeue(), command.method());
     }
 
     synchronized void reject(ChannelSession session, BasicReject command) {
-        List<Unacked> selected = selectUnacked(session, command.deliveryTag(), false, command.method());
+        settle(session, command.deliveryTag(), false, command.requeue(), command.method());
+    }
+
+    private void settle(ChannelSession session, long deliveryTag, boolean multiple, boolean shouldRequeue,
+                        AmqpMethod method) {
+        List<Unacked> selected = selectUnacked(session, deliveryTag, multiple, method);
         Set<QueueState> affected = new LinkedHashSet<>();
         removeUnacked(session, selected, affected);
-        if (command.requeue()) {
+        if (shouldRequeue) {
             requeue(selected, affected);
         }
         pumpAfterSettlement(session, selected, affected);
@@ -809,15 +797,7 @@ final class AmqpBroker {
     }
 
     private void requeueUnacked(ChannelSession session, Set<QueueState> affected) {
-        List<Unacked> outstanding = new ArrayList<>(session.unacked.values());
-        for (int index = outstanding.size() - 1; index >= 0; index--) {
-            Unacked delivery = outstanding.get(index);
-            QueueState queue = delivery.queue;
-            if (!queue.deleted && queues.get(delivery.queue.name) == queue) {
-                queue.ready.addFirst(delivery.message.redelivered());
-                affected.add(queue);
-            }
-        }
+        requeue(new ArrayList<>(session.unacked.values()), affected);
         session.unacked.clear();
     }
 

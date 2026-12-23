@@ -593,6 +593,20 @@ public final class AmqpCommandCodec {
         return (packed & (1 << index)) != 0;
     }
 
+    /** Clips a shortstr reply to 255 UTF-8 bytes without splitting a code point. */
+    static String fitShortstr(String text) {
+        Objects.requireNonNull(text, "text");
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length <= 255) {
+            return text;
+        }
+        int end = 255;
+        while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
+            end--;
+        }
+        return new String(bytes, 0, end, StandardCharsets.UTF_8);
+    }
+
     private static void requireFieldTableDepth(int depth) {
         if (depth > AmqpConstants.MAX_FIELD_TABLE_NESTING_DEPTH) {
             throw new IllegalArgumentException("field-table nesting depth " + depth
