@@ -1,6 +1,7 @@
 package com.project.mq.server;
 
 import com.project.mq.protocol.AmqpCommand;
+import com.project.mq.protocol.AmqpCommand.BasicPublish;
 import com.project.mq.protocol.AmqpCommand.ChannelClose;
 import com.project.mq.protocol.AmqpCommand.ChannelCloseOk;
 import com.project.mq.protocol.AmqpCommand.ChannelOpen;
@@ -13,17 +14,23 @@ import com.project.mq.protocol.AmqpCommand.ConnectionStart;
 import com.project.mq.protocol.AmqpCommand.ConnectionStartOk;
 import com.project.mq.protocol.AmqpCommand.ConnectionTune;
 import com.project.mq.protocol.AmqpCommand.ConnectionTuneOk;
+import com.project.mq.protocol.AmqpCommand.QueueDeclare;
+import com.project.mq.protocol.AmqpCommand.QueueDeclareOk;
 import com.project.mq.protocol.AmqpCommandCodec;
 import com.project.mq.protocol.AmqpConstants;
 import com.project.mq.protocol.AmqpFrame;
 import com.project.mq.protocol.AmqpFrameEncoder;
 import com.project.mq.protocol.AmqpMethod;
 import com.project.mq.protocol.AmqpProtocolHeader;
+import com.project.mq.storage.LogConfig;
+import com.project.mq.storage.LogStore;
+import com.project.mq.storage.QueueLog;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -33,9 +40,11 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -54,6 +63,9 @@ class AmqpServerIntegrationTest {
 
     private AmqpServer server;
     private int port;
+
+    @TempDir
+    Path tempDir;
 
     @BeforeEach
     void startServer() {
@@ -232,6 +244,92 @@ class AmqpServerIntegrationTest {
             assertEquals(0, limited.activeConnections(),
                     "all accepted connections must be accounted for after stop");
         }
+    }
+
+    @Test
+    void realSocketPersistentPublishSurvivesServerStopAndCanBeReadByAFreshLogAfterRestart() throws Exception {
+        Path storage = tempDir.resolve("t05-durable-log");
+        AmqpServerProperties durableProperties = new AmqpServerProperties();
+        durableProperties.setHost("127.0.0.1");
+        durableProperties.setPort(0);
+        durableProperties.setChannelMax(2047);
+        durableProperties.setFrameMax(AmqpConstants.DEFAULT_FRAME_MAX);
+        durableProperties.setHeartbeat(0);
+        durableProperties.setStorageDirectory(storage);
+        byte[] header = persistentHeader(73);
+        byte[] body = new byte[73];
+        for (int i = 0; i < body.length; i++) {
+            body[i] = (byte) (i * 61 + 11);
+        }
+        byte[] firstChunk = java.util.Arrays.copyOfRange(body, 0, 19);
+        byte[] secondChunk = java.util.Arrays.copyOfRange(body, 19, body.length);
+
+        AmqpServer durableServer = new AmqpServer(durableProperties);
+        durableServer.start();
+        try (Socket socket = new Socket("127.0.0.1", durableServer.boundPort())) {
+            socket.setSoTimeout(2_000);
+            socket.setTcpNoDelay(true);
+            OutputStream out = socket.getOutputStream();
+            InputStream in = socket.getInputStream();
+            out.write(AmqpProtocolHeader.AMQP_0_9_1.wireBytes());
+            out.flush();
+            assertInstanceOf(ConnectionStart.class, decode(readWireFrame(in, 2_000)));
+            send(out, new ConnectionStartOk(Map.of("product", "t05-raw-wire-test"), "PLAIN",
+                    PLAIN_GUEST, "en_US"));
+            ConnectionTune tune = assertInstanceOf(ConnectionTune.class, decode(readWireFrame(in, 2_000)));
+            send(out, new ConnectionTuneOk(tune.channelMax(), tune.frameMax(), tune.heartbeat()));
+            send(out, new ConnectionOpen("/", "", false));
+            assertEquals(new ConnectionOpenOk(""), decode(readWireFrame(in, 2_000)));
+            send(out, new ChannelOpen(1, ""));
+            assertEquals(new ChannelOpenOk(1, ""), decode(readWireFrame(in, 2_000)));
+            send(out, new QueueDeclare(1, 0, "t05.orders", false, true, false, false, false, Map.of()));
+            assertEquals("t05.orders", assertInstanceOf(QueueDeclareOk.class,
+                    decode(readWireFrame(in, 2_000))).queue());
+            send(out, new BasicPublish(1, 0, "", "t05.orders", false, false));
+            out.write(wire(new AmqpFrame(com.project.mq.protocol.AmqpFrameType.HEADER, 1, header)));
+            out.write(wire(new AmqpFrame(com.project.mq.protocol.AmqpFrameType.BODY, 1, firstChunk)));
+            out.write(wire(new AmqpFrame(com.project.mq.protocol.AmqpFrameType.BODY, 1, secondChunk)));
+            out.flush();
+            send(out, new ChannelClose(1, 200, "OK", 0, 0));
+            assertEquals(new ChannelCloseOk(1), decode(readWireFrame(in, 2_000)));
+            send(out, new ConnectionClose(200, "OK", 0, 0));
+            assertEquals(new ConnectionCloseOk(), decode(readWireFrame(in, 2_000)));
+        } finally {
+            durableServer.stop();
+        }
+
+        try (LogStore reopened = new LogStore(storage, LogConfig.defaults())) {
+            QueueLog log = reopened.openQueue("t05.orders");
+            assertEquals(1, log.nextSequence());
+            assertEquals(1, log.recoveryReport().messages());
+            assertEquals(0, log.recoveryReport().discardedTailBytes());
+            var stored = log.read(0).orElseThrow();
+            assertArrayEquals(header, stored.content().headerPayload());
+            assertArrayEquals(firstChunk, stored.content().bodyFrames().get(0).payload());
+            assertArrayEquals(secondChunk, stored.content().bodyFrames().get(1).payload());
+            assertArrayEquals(body, stored.content().body());
+            assertEquals(3, stored.content().frames().size(), "HEADER plus the original two BODY chunks");
+        }
+
+        AmqpServer restarted = new AmqpServer(durableProperties);
+        restarted.start();
+        restarted.stop();
+        try (LogStore reopenedAgain = new LogStore(storage, LogConfig.defaults())) {
+            QueueLog log = reopenedAgain.openQueue("t05.orders");
+            assertEquals(1, log.recoveryReport().messages());
+            assertEquals(73, log.read(0).orElseThrow().content().body().length);
+        }
+        System.out.println("T05 ACCEPTANCE socket_publish=1 restart_read=1 body_bytes=73 frames=3");
+    }
+
+    private static byte[] persistentHeader(int bodySize) {
+        return ByteBuffer.allocate(15)
+                .putShort((short) 60)
+                .putShort((short) 0)
+                .putLong(bodySize)
+                .putShort((short) 0x1000)
+                .put((byte) 2)
+                .array();
     }
 
     private Socket connect() throws IOException {

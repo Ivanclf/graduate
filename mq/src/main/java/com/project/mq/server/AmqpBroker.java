@@ -22,10 +22,16 @@ import com.project.mq.protocol.AmqpCommand.QueueDelete;
 import com.project.mq.protocol.AmqpCommand.QueuePurge;
 import com.project.mq.protocol.AmqpConstants;
 import com.project.mq.protocol.AmqpContentHeader;
+import com.project.mq.protocol.AmqpFrame;
+import com.project.mq.protocol.AmqpFrameType;
 import com.project.mq.protocol.AmqpMethod;
 import com.project.mq.protocol.AmqpProtocolException;
 import com.project.mq.protocol.FrameProtocolException;
+import com.project.mq.storage.LogStore;
+import com.project.mq.storage.MessageContent;
+import com.project.mq.storage.QueueLog;
 
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -49,8 +55,12 @@ import java.util.UUID;
  * delivered or consumed by {@code basic.get}; manual-ack deliveries remain in the
  * channel's unacked table until acked, rejected or re-queued.</p>
  *
- * <p>This is deliberately an in-memory slice: {@code durable} is retained as a declaration
- * attribute for passive/precondition checks but does not create a durable log (T05).</p>
+ * <p>T05 adds the durable-queue write prototype: when a {@link LogStore} is configured, a
+ * durable queue with a persistent message (delivery-mode 2) appends the original content
+ * HEADER and BODY frames before the message becomes ready in memory. With storage enabled,
+ * persistent inbound content is captured (its destination can change until completion)
+ * under a connection-scoped budget covering frame bytes and object overhead. Queue metadata,
+ * acknowledgement state and recovered delivery are not yet restored here (T07/T08).</p>
  */
 final class AmqpBroker {
 
@@ -58,21 +68,44 @@ final class AmqpBroker {
     private static final byte[] EMPTY_BODY = new byte[0];
     private static final int BODY_BLOCK_SIZE = 8 * 1024;
     private static final long BODY_BLOCK_OVERHEAD_BYTES = 64;
+    private static final long CAPTURED_FRAME_OVERHEAD_BYTES = 64;
 
     private final long maxMessageBytes;
     private final long maxPendingBodyBytesPerConnection;
     private final long maxPendingHeaderBytesPerConnection;
+    private final long maxPendingCapturedBytesPerConnection;
+    private final LogStore logStore;
     private final Map<String, QueueState> queues = new LinkedHashMap<>();
     private final Set<ChannelSession> channels = new LinkedHashSet<>();
     private final Map<Long, PendingBudget> pendingByConnection = new HashMap<>();
 
     AmqpBroker(AmqpServerProperties properties) {
+        this(properties, null);
+    }
+
+    AmqpBroker(AmqpServerProperties properties, LogStore logStore) {
         this.maxMessageBytes = properties.getMaxMessageSize();
         // Reserve boundaries, not just user bytes: block object overhead belongs to the
         // body reservation, and retained raw HEADER payloads have their own allowance.
         this.maxPendingBodyBytesPerConnection = 2 * reservedBodyBytes(maxMessageBytes);
         this.maxPendingHeaderBytesPerConnection =
                 2 * ((long) properties.getFrameMax() - AmqpConstants.FRAME_OVERHEAD);
+        this.logStore = logStore;
+        this.maxPendingCapturedBytesPerConnection = logStore == null ? 0
+                : (long) logStore.config().maxBatchBytes() - QueueLog.BATCH_HEADER_BYTES;
+    }
+
+    /**
+     * Budget needed to retain a maximum-sized message when legal frame-max negotiation uses
+     * the smallest allowed payload (8192 - 8 bytes) for every BODY frame. Smaller frames
+     * consume more budget and may be rejected with a bounded RESOURCE-ERROR by policy.
+     */
+    static long requiredCapturedFrameBudget(long maxMessageSize, int frameMax) {
+        long smallestFramePayload = AmqpConstants.FRAME_MIN_SIZE - AmqpConstants.FRAME_OVERHEAD;
+        long bodyFrames = maxMessageSize == 0 ? 0
+                : (maxMessageSize + smallestFramePayload - 1) / smallestFramePayload;
+        return frameMax + CAPTURED_FRAME_OVERHEAD_BYTES + maxMessageSize
+                + bodyFrames * (AmqpConstants.FRAME_OVERHEAD + CAPTURED_FRAME_OVERHEAD_BYTES);
     }
 
     /** Outbound operations for one logical channel. */
@@ -139,6 +172,7 @@ final class AmqpBroker {
         private final boolean autoDelete;
         private final Map<String, Object> arguments;
         private final long ownerConnectionId;
+        private final QueueLog log;
         private final Deque<Message> ready = new ArrayDeque<>();
         private final List<Consumer> consumers = new ArrayList<>();
         private int nextConsumer;
@@ -146,13 +180,14 @@ final class AmqpBroker {
         private boolean deleted;
 
         private QueueState(String name, boolean durable, boolean exclusive, boolean autoDelete,
-                           Map<String, Object> arguments, long ownerConnectionId) {
+                           Map<String, Object> arguments, long ownerConnectionId, QueueLog log) {
             this.name = name;
             this.durable = durable;
             this.exclusive = exclusive;
             this.autoDelete = autoDelete;
             this.arguments = arguments;
             this.ownerConnectionId = ownerConnectionId;
+            this.log = log;
         }
     }
 
@@ -199,6 +234,9 @@ final class AmqpBroker {
         private long receivedBytes;
         private long reservedBodyBytes;
         private long reservedHeaderBytes;
+        private long reservedCapturedBytes;
+        private boolean captureContent;
+        private final List<AmqpFrame> contentFrames = new ArrayList<>();
 
         private PendingPublish(BasicPublish command) {
             this.command = command;
@@ -245,6 +283,7 @@ final class AmqpBroker {
     private static final class PendingBudget {
         private long bodyBytes;
         private long headerBytes;
+        private long capturedBytes;
     }
 
     private static final class Message {
@@ -340,8 +379,16 @@ final class AmqpBroker {
                         command.method());
             }
             long owner = command.exclusive() ? session.connectionId : -1;
+            QueueLog log = null;
+            if (command.durable() && logStore != null) {
+                try {
+                    log = logStore.openQueue(name);
+                } catch (IOException failure) {
+                    throw new IllegalStateException("cannot open durable queue log for '" + name + "'", failure);
+                }
+            }
             queue = new QueueState(name, command.durable(), command.exclusive(), command.autoDelete(),
-                    command.arguments(), owner);
+                    command.arguments(), owner, log);
             queues.put(name, queue);
             return new Declaration(name, 0, 0);
         }
@@ -492,9 +539,16 @@ final class AmqpBroker {
         }
         long requestedBody = reservedBodyBytes(header.bodySize());
         long requestedHeader = header.rawPayloadSize();
+        // The destination is resolved when content completes. While the body is arriving,
+        // another channel may create/delete/redeclare the routing-key queue, so capture
+        // every persistent inbound header while storage is enabled; bounded by budget below.
+        boolean capture = header.isPersistent() && logStore != null;
+        long requestedCaptured = capture ? (long) header.rawPayloadSize() + AmqpConstants.FRAME_OVERHEAD
+                + CAPTURED_FRAME_OVERHEAD_BYTES : 0;
         PendingBudget used = pendingByConnection.get(session.connectionId);
         long usedBody = used == null ? 0 : used.bodyBytes;
         long usedHeader = used == null ? 0 : used.headerBytes;
+        long usedCaptured = used == null ? 0 : used.capturedBytes;
         if (usedBody > maxPendingBodyBytesPerConnection - requestedBody
                 || usedHeader > maxPendingHeaderBytesPerConnection - requestedHeader) {
             throw AmqpProtocolException.resourceError(
@@ -504,15 +558,27 @@ final class AmqpBroker {
                             + " (limit " + maxPendingHeaderBytesPerConnection + ")",
                     pending.command.method().classId(), pending.command.method().methodId());
         }
+        if (requestedCaptured > maxPendingCapturedBytesPerConnection - usedCaptured) {
+            throw AmqpProtocolException.resourceError(
+                    "connection in-flight retained-frame budget exceeded: " + usedCaptured + "+"
+                            + requestedCaptured + " bytes (limit " + maxPendingCapturedBytesPerConnection + ")",
+                    pending.command.method().classId(), pending.command.method().methodId());
+        }
         if (used == null) {
             used = new PendingBudget();
             pendingByConnection.put(session.connectionId, used);
         }
         used.bodyBytes += requestedBody;
         used.headerBytes += requestedHeader;
+        used.capturedBytes += requestedCaptured;
         pending.header = header;
         pending.reservedBodyBytes = requestedBody;
         pending.reservedHeaderBytes = requestedHeader;
+        pending.reservedCapturedBytes = requestedCaptured;
+        pending.captureContent = capture;
+        if (capture) {
+            pending.contentFrames.add(new AmqpFrame(AmqpFrameType.HEADER, session.channel, header.rawPayload()));
+        }
         if (header.bodySize() == 0) {
             finishPublish(session);
         }
@@ -527,6 +593,22 @@ final class AmqpBroker {
         if (payload.length > remaining) {
             throw FrameProtocolException.frameError("BODY payload " + payload.length
                     + " exceeds the remaining content size " + remaining);
+        }
+        if (pending.captureContent) {
+            long requestedCaptured = (long) payload.length + AmqpConstants.FRAME_OVERHEAD
+                    + CAPTURED_FRAME_OVERHEAD_BYTES;
+            PendingBudget used = pendingByConnection.get(session.connectionId);
+            long usedCaptured = used == null ? 0 : used.capturedBytes;
+            if (used == null || requestedCaptured > maxPendingCapturedBytesPerConnection - usedCaptured) {
+                throw AmqpProtocolException.resourceError(
+                        "connection in-flight retained-frame budget exceeded: " + usedCaptured + "+"
+                                + requestedCaptured + " bytes (limit " + maxPendingCapturedBytesPerConnection
+                                + ")", pending.command.method().classId(),
+                        pending.command.method().methodId());
+            }
+            used.capturedBytes += requestedCaptured;
+            pending.reservedCapturedBytes += requestedCaptured;
+            pending.contentFrames.add(new AmqpFrame(AmqpFrameType.BODY, session.channel, payload));
         }
         if (payload.length > 0) {
             pending.appendBody(payload);
@@ -553,6 +635,14 @@ final class AmqpBroker {
             }
             return;
         }
+        if (queue.log != null && pending.captureContent) {
+            try {
+                queue.log.append(new MessageContent(pending.contentFrames));
+            } catch (IOException failure) {
+                throw new IllegalStateException("cannot append persistent message to durable queue '"
+                        + queue.name + "'", failure);
+            }
+        }
         queue.ready.addLast(message);
         pump(queue);
     }
@@ -563,20 +653,24 @@ final class AmqpBroker {
     }
 
     private void releasePendingReservation(ChannelSession session, PendingPublish pending) {
-        if (pending == null || (pending.reservedBodyBytes == 0 && pending.reservedHeaderBytes == 0)) {
+        if (pending == null || (pending.reservedBodyBytes == 0 && pending.reservedHeaderBytes == 0
+                && pending.reservedCapturedBytes == 0)) {
             return;
         }
         PendingBudget used = pendingByConnection.get(session.connectionId);
         if (used == null || used.bodyBytes < pending.reservedBodyBytes
-                || used.headerBytes < pending.reservedHeaderBytes) {
+                || used.headerBytes < pending.reservedHeaderBytes
+                || used.capturedBytes < pending.reservedCapturedBytes) {
             throw new IllegalStateException("in-flight reservation accounting underflow for connection "
                     + session.connectionId);
         }
         used.bodyBytes -= pending.reservedBodyBytes;
         used.headerBytes -= pending.reservedHeaderBytes;
+        used.capturedBytes -= pending.reservedCapturedBytes;
         pending.reservedBodyBytes = 0;
         pending.reservedHeaderBytes = 0;
-        if (used.bodyBytes == 0 && used.headerBytes == 0) {
+        pending.reservedCapturedBytes = 0;
+        if (used.bodyBytes == 0 && used.headerBytes == 0 && used.capturedBytes == 0) {
             pendingByConnection.remove(session.connectionId, used);
         }
     }

@@ -3,6 +3,7 @@ package com.project.mq.server;
 import com.project.mq.protocol.AmqpFrameDecoder;
 import com.project.mq.protocol.AmqpFrameEncoder;
 import com.project.mq.protocol.AmqpProtocolHeaderDecoder;
+import com.project.mq.storage.LogStore;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -22,6 +23,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +48,7 @@ public class AmqpServer implements SmartLifecycle {
     private EventLoopGroup workerGroup;
     private final AtomicInteger activeConnections = new AtomicInteger();
     private volatile Channel serverChannel;
+    private volatile LogStore logStore;
     private volatile boolean running;
 
     public AmqpServer(AmqpServerProperties properties) {
@@ -68,8 +71,17 @@ public class AmqpServer implements SmartLifecycle {
                 new DefaultThreadFactory("mq-amqp-boss"), ioHandlerFactory);
         workerGroup = new MultiThreadIoEventLoopGroup(1,
                 new DefaultThreadFactory("mq-amqp-worker"), ioHandlerFactory);
-        AmqpBroker newBroker = new AmqpBroker(properties);
+        LogStore openedLogStore = null;
         try {
+            if (properties.getStorageDirectory() != null) {
+                try {
+                    openedLogStore = new LogStore(properties.getStorageDirectory(), properties.logConfig());
+                } catch (IOException failure) {
+                    throw new IllegalStateException("cannot open AMQP storage directory "
+                            + properties.getStorageDirectory(), failure);
+                }
+            }
+            AmqpBroker newBroker = new AmqpBroker(properties, openedLogStore);
             ServerBootstrap bootstrap = new ServerBootstrap()
                     .group(bossGroup, workerGroup)
                     .channel(serverChannelClass)
@@ -100,10 +112,12 @@ public class AmqpServer implements SmartLifecycle {
                         + ":" + properties.getPort(), bind.cause());
             }
             serverChannel = bind.channel();
+            logStore = openedLogStore;
             running = true;
             LOG.info("AMQP server listening on {} (transport={})",
                     serverChannel.localAddress(), serverChannel.getClass().getSimpleName());
         } catch (RuntimeException failure) {
+            closeLogStore(openedLogStore, failure);
             shutdownEventLoops();
             throw failure;
         }
@@ -121,7 +135,27 @@ public class AmqpServer implements SmartLifecycle {
             listening.close().awaitUninterruptibly();
         }
         shutdownEventLoops();
+        LogStore store = logStore;
+        logStore = null;
+        if (store != null) {
+            try {
+                store.close();
+            } catch (IOException failure) {
+                LOG.warn("failed to close AMQP queue logs cleanly", failure);
+            }
+        }
         LOG.info("AMQP server stopped");
+    }
+
+    private static void closeLogStore(LogStore store, RuntimeException failure) {
+        if (store == null) {
+            return;
+        }
+        try {
+            store.close();
+        } catch (IOException closeFailure) {
+            failure.addSuppressed(closeFailure);
+        }
     }
 
     private void shutdownEventLoops() {

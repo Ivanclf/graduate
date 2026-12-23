@@ -1,9 +1,12 @@
 package com.project.mq.server;
 
 import com.project.mq.protocol.AmqpConstants;
+import com.project.mq.storage.LogConfig;
+import com.project.mq.storage.QueueLog;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Objects;
 
@@ -27,6 +30,10 @@ public class AmqpServerProperties {
     private String username = "guest";
     private String password = "guest";
     private String virtualHost = "/";
+    private Path storageDirectory;
+    private long storageSegmentBytes = LogConfig.DEFAULT_MAX_SEGMENT_BYTES;
+    private long storageIndexIntervalBytes = LogConfig.DEFAULT_INDEX_INTERVAL_BYTES;
+    private int storageMaxBatchBytes = LogConfig.DEFAULT_MAX_BATCH_BYTES;
 
     public String getHost() {
         return host;
@@ -116,6 +123,46 @@ public class AmqpServerProperties {
         this.virtualHost = virtualHost;
     }
 
+    /**
+     * T05 prototype log root. Null keeps the broker purely in-memory, including for
+     * durable queue declarations; setting a directory appends persistent messages only.
+     */
+    public Path getStorageDirectory() {
+        return storageDirectory;
+    }
+
+    public void setStorageDirectory(Path storageDirectory) {
+        this.storageDirectory = storageDirectory;
+    }
+
+    public long getStorageSegmentBytes() {
+        return storageSegmentBytes;
+    }
+
+    public void setStorageSegmentBytes(long storageSegmentBytes) {
+        this.storageSegmentBytes = storageSegmentBytes;
+    }
+
+    public long getStorageIndexIntervalBytes() {
+        return storageIndexIntervalBytes;
+    }
+
+    public void setStorageIndexIntervalBytes(long storageIndexIntervalBytes) {
+        this.storageIndexIntervalBytes = storageIndexIntervalBytes;
+    }
+
+    public int getStorageMaxBatchBytes() {
+        return storageMaxBatchBytes;
+    }
+
+    public void setStorageMaxBatchBytes(int storageMaxBatchBytes) {
+        this.storageMaxBatchBytes = storageMaxBatchBytes;
+    }
+
+    LogConfig logConfig() {
+        return new LogConfig(storageSegmentBytes, storageIndexIntervalBytes, storageMaxBatchBytes);
+    }
+
     /** Fail early on values that cannot form a valid tune proposal or listen address. */
     void validate() {
         Objects.requireNonNull(host, "host");
@@ -169,6 +216,18 @@ public class AmqpServerProperties {
         }
         if (virtualHost.getBytes(StandardCharsets.UTF_8).length > 255) {
             throw new IllegalArgumentException("mq.amqp.virtual-host exceeds the 255-byte shortstr limit");
+        }
+        LogConfig config = logConfig();
+        if (storageDirectory != null) {
+            long captureBudget = (long) config.maxBatchBytes() - QueueLog.BATCH_HEADER_BYTES;
+            long minimum = AmqpBroker.requiredCapturedFrameBudget(maxMessageSize, frameMax);
+            if (captureBudget < minimum) {
+                throw new IllegalArgumentException("mq.amqp.storage-max-batch-bytes "
+                        + config.maxBatchBytes() + " cannot fit a maximum-size message ("
+                        + maxMessageSize + " body bytes) with its content HEADER/BODY frame capture; "
+                        + "increase mq.amqp.storage-max-batch-bytes to at least " + (minimum
+                        + QueueLog.BATCH_HEADER_BYTES));
+            }
         }
     }
 }

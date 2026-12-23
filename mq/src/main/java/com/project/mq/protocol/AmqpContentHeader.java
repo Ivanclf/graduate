@@ -13,10 +13,12 @@ public final class AmqpContentHeader {
 
     private final byte[] rawPayload;
     private final long bodySize;
+    private final int deliveryMode;
 
-    private AmqpContentHeader(byte[] rawPayload, long bodySize) {
+    private AmqpContentHeader(byte[] rawPayload, long bodySize, int deliveryMode) {
         this.rawPayload = rawPayload;
         this.bodySize = bodySize;
+        this.deliveryMode = deliveryMode;
     }
 
     public static AmqpContentHeader decode(AmqpFrame frame) {
@@ -59,8 +61,8 @@ public final class AmqpContentHeader {
                     "Basic properties have no defined reserved or continuation flag: 0x"
                             + Integer.toHexString(propertyFlags));
         }
-        validateProperties(payload, propertyFlags, 14);
-        return new AmqpContentHeader(payload.clone(), bodySize);
+        int deliveryMode = validateProperties(payload, propertyFlags, 14);
+        return new AmqpContentHeader(payload.clone(), bodySize, deliveryMode);
     }
 
     public long bodySize() {
@@ -77,18 +79,36 @@ public final class AmqpContentHeader {
     }
 
     /**
+     * The decoded basic-properties delivery-mode, or zero when the optional property is
+     * absent. AMQP defines 1 as transient and 2 as persistent; the raw property bytes are
+     * still retained unchanged for forwarding.
+     */
+    public int deliveryMode() {
+        return deliveryMode;
+    }
+
+    public boolean isPersistent() {
+        return deliveryMode == 2;
+    }
+
+    /**
      * Validates the lengths of the known basic-property fields without decoding the field
      * tables' internal value types. Property bytes stay opaque to the broker, but a
      * truncated property must not be accepted and later delivered as a malformed header.
      */
-    private static void validateProperties(byte[] payload, int flags, int start) {
+    private static int validateProperties(byte[] payload, int flags, int start) {
         int position = start;
         position = skipShortstrIfPresent(payload, flags, 0x8000, "content-type", position);
         position = skipShortstrIfPresent(payload, flags, 0x4000, "content-encoding", position);
         if ((flags & 0x2000) != 0) {
             position = skipTable(payload, "headers", position);
         }
-        position = skipOctetIfPresent(payload, flags, 0x1000, "delivery-mode", position);
+        int deliveryMode = 0;
+        if ((flags & 0x1000) != 0) {
+            requirePropertyBytes(payload, position, 1, "delivery-mode");
+            deliveryMode = payload[position] & 0xFF;
+            position++;
+        }
         position = skipOctetIfPresent(payload, flags, 0x0800, "priority", position);
         position = skipShortstrIfPresent(payload, flags, 0x0400, "correlation-id", position);
         position = skipShortstrIfPresent(payload, flags, 0x0200, "reply-to", position);
@@ -106,6 +126,7 @@ public final class AmqpContentHeader {
             throw FrameProtocolException.frameError("Content HEADER has " + (payload.length - position)
                     + " trailing bytes after its basic properties");
         }
+        return deliveryMode;
     }
 
     private static int skipShortstrIfPresent(byte[] payload, int flags, int mask, String name,
