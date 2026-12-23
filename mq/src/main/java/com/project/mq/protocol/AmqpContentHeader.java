@@ -152,16 +152,121 @@ public final class AmqpContentHeader {
 
     private static int skipTable(byte[] payload, String name, int position) {
         requirePropertyBytes(payload, position, 4, name);
-        long length = ((long) (payload[position] & 0xFF) << 24)
+        long length = readUnsignedInt(payload, position);
+        int start = position + 4;
+        if (length > payload.length - start) {
+            throw FrameProtocolException.frameError("Content HEADER property '" + name
+                    + "' declares " + length + " bytes but only " + (payload.length - start) + " remain");
+        }
+        int end = start + (int) length;
+        validateFieldTable(payload, start, end, 0, name);
+        return end;
+    }
+
+    private static void validateFieldTable(byte[] payload, int start, int end, int depth, String name) {
+        requireTableDepth(depth, name);
+        int position = start;
+        while (position < end) {
+            int keyLength = payload[position++] & 0xFF;
+            requireFieldBytes(payload, position, end, keyLength, name, "field name");
+            position += keyLength;
+            requireFieldBytes(payload, position, end, 1, name, "field type");
+            int tag = payload[position++] & 0xFF;
+            position = skipFieldValue(payload, position, end, tag, depth, name);
+        }
+    }
+
+    private static void validateFieldArray(byte[] payload, int start, int end, int depth, String name) {
+        requireTableDepth(depth, name);
+        int position = start;
+        while (position < end) {
+            int tag = payload[position++] & 0xFF;
+            position = skipFieldValue(payload, position, end, tag, depth, name);
+        }
+    }
+
+    private static int skipFieldValue(byte[] payload, int position, int end, int tag, int depth,
+                                      String name) {
+        return switch (tag) {
+            // AMQP booleans are one octet: zero is false and any nonzero value is true.
+            case 't' -> requireFieldBytes(payload, position, end, 1, name, "boolean");
+            case 'b', 'B' -> requireFieldBytes(payload, position, end, 1, name, "octet value");
+            case 's', 'u' -> requireFieldBytes(payload, position, end, 2, name, "short value");
+            case 'I', 'i', 'f' -> requireFieldBytes(payload, position, end, 4, name, "32-bit value");
+            case 'l', 'L', 'd', 'T' -> requireFieldBytes(payload, position, end, 8, name, "64-bit value");
+            case 'D' -> requireFieldBytes(payload, position, end, 5, name, "decimal value");
+            case 'V' -> position;
+            case 'S', 'x' -> skipLengthPrefixedBytes(payload, position, end, name, "string/bytes");
+            case 'F' -> skipNestedTable(payload, position, end, depth, name);
+            case 'A' -> skipFieldArray(payload, position, end, depth, name);
+            default -> throw malformedTable(name, "unsupported field type tag 0x"
+                    + String.format(java.util.Locale.ROOT, "%02X", tag) + " at offset " + (position - 1));
+        };
+    }
+
+    private static int skipLengthPrefixedBytes(byte[] payload, int position, int end, String name,
+                                               String what) {
+        requireFieldBytes(payload, position, end, 4, name, what + " length");
+        long length = readUnsignedInt(payload, position);
+        int start = position + 4;
+        if (length > end - start) {
+            throw malformedTable(name, what + " declares " + length + " bytes but only "
+                    + (end - start) + " remain");
+        }
+        return start + (int) length;
+    }
+
+    private static int skipNestedTable(byte[] payload, int position, int end, int depth, String name) {
+        requireFieldBytes(payload, position, end, 4, name, "nested table length");
+        long length = readUnsignedInt(payload, position);
+        int start = position + 4;
+        if (length > end - start) {
+            throw malformedTable(name, "nested table declares " + length + " bytes but only "
+                    + (end - start) + " remain");
+        }
+        int nestedEnd = start + (int) length;
+        validateFieldTable(payload, start, nestedEnd, depth + 1, name);
+        return nestedEnd;
+    }
+
+    private static int skipFieldArray(byte[] payload, int position, int end, int depth, String name) {
+        requireFieldBytes(payload, position, end, 4, name, "array length");
+        long length = readUnsignedInt(payload, position);
+        int start = position + 4;
+        if (length > end - start) {
+            throw malformedTable(name, "array declares " + length + " bytes but only "
+                    + (end - start) + " remain");
+        }
+        int arrayEnd = start + (int) length;
+        validateFieldArray(payload, start, arrayEnd, depth + 1, name);
+        return arrayEnd;
+    }
+
+    private static long readUnsignedInt(byte[] payload, int position) {
+        return ((long) (payload[position] & 0xFF) << 24)
                 | ((long) (payload[position + 1] & 0xFF) << 16)
                 | ((long) (payload[position + 2] & 0xFF) << 8)
-                | (payload[position + 3] & 0xFFL);
-        position += 4;
-        if (length > payload.length - position) {
-            throw FrameProtocolException.frameError("Content HEADER property '" + name
-                    + "' declares " + length + " bytes but only " + (payload.length - position) + " remain");
+                | (long) (payload[position + 3] & 0xFF);
+    }
+
+    private static int requireFieldBytes(byte[] payload, int position, int end, int needed, String name,
+                                         String what) {
+        if (needed < 0 || needed > end - position) {
+            throw malformedTable(name, "truncated " + what + " at offset " + position + ": need "
+                    + needed + " bytes, have " + Math.max(0, end - position));
         }
-        return position + (int) length;
+        return position + needed;
+    }
+
+    private static void requireTableDepth(int depth, String name) {
+        if (depth > AmqpConstants.MAX_FIELD_TABLE_NESTING_DEPTH) {
+            throw malformedTable(name, "field table nesting depth " + depth + " exceeds local limit "
+                    + AmqpConstants.MAX_FIELD_TABLE_NESTING_DEPTH);
+        }
+    }
+
+    private static FrameProtocolException malformedTable(String name, String detail) {
+        return FrameProtocolException.frameError("Content HEADER property '" + name + "' " + detail);
     }
 
     private static void requirePropertyBytes(byte[] payload, int position, int needed, String name) {

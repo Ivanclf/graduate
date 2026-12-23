@@ -397,12 +397,24 @@ class AmqpCommandCodecTest {
 
     @Test
     void connectionMethodsMustUseChannelZeroAndChannelMethodsMustUseNonzeroChannel() {
-        AmqpFrame validTune = AmqpCommandCodec.encode(new ConnectionTune(2047, 131_072L, 60));
-        AmqpProtocolException connectionOnChannelOne = assertThrows(AmqpProtocolException.class,
-                () -> AmqpCommandCodec.decode(new AmqpFrame(AmqpFrameType.METHOD, 1, validTune.payload())));
-        assertReply(connectionOnChannelOne, 503, "COMMAND-INVALID");
-        assertEquals(AmqpMethod.CONNECTION_TUNE.classId(), connectionOnChannelOne.classId());
-        assertEquals(AmqpMethod.CONNECTION_TUNE.methodId(), connectionOnChannelOne.methodId());
+        List<AmqpCommand> connectionMethods = List.of(
+                new ConnectionStart(0, 9, Map.of(), "PLAIN", "en_US"),
+                new ConnectionStartOk(Map.of(), "PLAIN", new byte[0], "en_US"),
+                new ConnectionTune(2047, 131_072L, 60),
+                new ConnectionTuneOk(2047, 131_072L, 60),
+                new ConnectionOpen("/", "", false),
+                new ConnectionOpenOk(""),
+                new ConnectionClose(200, "OK", 0, 0),
+                new ConnectionCloseOk());
+        for (AmqpCommand command : connectionMethods) {
+            AmqpFrame valid = AmqpCommandCodec.encode(command);
+            AmqpProtocolException connectionOnChannelOne = assertThrows(AmqpProtocolException.class,
+                    () -> AmqpCommandCodec.decode(new AmqpFrame(AmqpFrameType.METHOD, 1, valid.payload())),
+                    command.method().amqpName());
+            assertReply(connectionOnChannelOne, 503, "COMMAND-INVALID");
+            assertEquals(command.method().classId(), connectionOnChannelOne.classId());
+            assertEquals(command.method().methodId(), connectionOnChannelOne.methodId());
+        }
 
         AmqpFrame validChannelOpen = AmqpCommandCodec.encode(new ChannelOpen(1, ""));
         AmqpProtocolException channelOpenOnZero = assertThrows(AmqpProtocolException.class,

@@ -30,6 +30,8 @@ import com.project.mq.protocol.FrameProtocolException;
 import com.project.mq.storage.LogStore;
 import com.project.mq.storage.MessageContent;
 import com.project.mq.storage.QueueLog;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -64,6 +66,7 @@ import java.util.UUID;
  */
 final class AmqpBroker {
 
+    private static final Logger LOG = LoggerFactory.getLogger(AmqpBroker.class);
     static final String NO_ROUTE_TEXT = "NO-ROUTE - no queue matches the routing key";
     private static final byte[] EMPTY_BODY = new byte[0];
     private static final int BODY_BLOCK_SIZE = 8 * 1024;
@@ -138,6 +141,8 @@ final class AmqpBroker {
         private int globalOutstanding;
         /** Most recent consumer queue served by the channel-wide window. */
         private QueueState lastGlobalDeliveryQueue;
+        /** Most recently declared queue for AMQP's empty-queue-name shorthand. */
+        private String lastDeclaredQueue;
         private boolean closing;
         private boolean released;
         private PendingPublish pending;
@@ -357,7 +362,10 @@ final class AmqpBroker {
         }
         for (QueueState queue : new ArrayList<>(queues.values())) {
             if (queue.exclusive && queue.ownerConnectionId == connectionId) {
-                removeQueue(queue, false);
+                IOException storageFailure = removeQueue(queue, false);
+                if (storageFailure != null) {
+                    LOG.warn("failed to remove storage for exclusive queue '{}'", queue.name, storageFailure);
+                }
             }
         }
     }
@@ -391,10 +399,12 @@ final class AmqpBroker {
             queue = new QueueState(name, command.durable(), command.exclusive(), command.autoDelete(),
                     command.arguments(), owner, log);
             queues.put(name, queue);
+            session.lastDeclaredQueue = name;
             return new Declaration(name, 0, 0);
         }
         requireQueueAccess(session, queue, command.method());
         if (command.passive()) {
+            session.lastDeclaredQueue = name;
             return new Declaration(name, queue.ready.size(), queue.consumers.size());
         }
         if (queue.durable != command.durable()
@@ -405,12 +415,14 @@ final class AmqpBroker {
                     "inequivalent declaration for queue '" + name + "' in vhost '/'",
                     session.channel, command.method());
         }
+        session.lastDeclaredQueue = name;
         return new Declaration(name, queue.ready.size(), queue.consumers.size());
     }
 
     synchronized long purge(ChannelSession session, QueuePurge command) {
         requireTicket(session, command.ticket(), command.method());
-        QueueState queue = requireQueue(session, command.queue(), command.method());
+        String name = resolveQueueName(session, command.queue(), command.method());
+        QueueState queue = requireQueue(session, name, command.method());
         long count = queue.ready.size();
         queue.ready.clear();
         return count;
@@ -418,13 +430,18 @@ final class AmqpBroker {
 
     synchronized long delete(ChannelSession session, QueueDelete command) {
         requireTicket(session, command.ticket(), command.method());
-        QueueState queue = queues.get(command.queue());
+        String name = resolveQueueName(session, command.queue(), command.method());
+        QueueState queue = queues.get(name);
         if (queue == null) {
-            if (command.queue().isEmpty()) {
-                throw AmqpChannelException.notFound("no queue with an empty name exists",
-                        session.channel, command.method());
-            }
             // RabbitMQ makes queue.delete idempotent: deleting an absent named queue succeeds.
+            if (logStore != null) {
+                try {
+                    logStore.deleteQueue(name);
+                } catch (IOException failure) {
+                    throw AmqpProtocolException.internalError(
+                            "cannot remove durable queue log for '" + name + "'");
+                }
+            }
             return 0;
         }
         requireQueueAccess(session, queue, command.method());
@@ -437,7 +454,11 @@ final class AmqpBroker {
                     "queue '" + queue.name + "' in vhost '/' is not empty", session.channel, command.method());
         }
         long count = queue.ready.size();
-        removeQueue(queue, true);
+        IOException storageFailure = removeQueue(queue, true);
+        if (storageFailure != null) {
+            throw AmqpProtocolException.internalError(
+                    "cannot remove durable queue log for '" + queue.name + "'");
+        }
         return count;
     }
 
@@ -464,7 +485,8 @@ final class AmqpBroker {
 
     synchronized void consume(ChannelSession session, BasicConsume command) {
         requireTicket(session, command.ticket(), command.method());
-        QueueState queue = requireQueue(session, command.queue(), command.method());
+        String name = resolveQueueName(session, command.queue(), command.method());
+        QueueState queue = requireQueue(session, name, command.method());
         String tag = command.consumerTag().isEmpty()
                 ? generatedName("amq.ctag-", session.consumers.keySet()) : command.consumerTag();
         if (session.consumers.containsKey(tag)) {
@@ -678,7 +700,8 @@ final class AmqpBroker {
 
     synchronized void basicGet(ChannelSession session, BasicGet command) {
         requireTicket(session, command.ticket(), command.method());
-        QueueState queue = requireQueue(session, command.queue(), command.method());
+        String name = resolveQueueName(session, command.queue(), command.method());
+        QueueState queue = requireQueue(session, name, command.method());
         if (queue.ready.isEmpty()) {
             session.sink.send(new BasicGetEmpty(session.channel, ""));
             return;
@@ -914,13 +937,17 @@ final class AmqpBroker {
     private void autoDeleteIfNeeded(QueueState queue) {
         if (queue.autoDelete && queue.hadConsumer && queue.consumers.isEmpty()
                 && !queue.deleted && queues.get(queue.name) == queue) {
-            removeQueue(queue, false);
+            IOException storageFailure = removeQueue(queue, false);
+            if (storageFailure != null) {
+                LOG.warn("failed to remove storage for auto-delete queue '{}'", queue.name, storageFailure);
+            }
         }
     }
 
-    private void removeQueue(QueueState queue, boolean notifyConsumers) {
+    /** Returns a storage-cleanup failure after memory state has already been removed. */
+    private IOException removeQueue(QueueState queue, boolean notifyConsumers) {
         if (queue.deleted || queues.get(queue.name) != queue) {
-            return;
+            return null;
         }
         queues.remove(queue.name);
         queue.deleted = true;
@@ -933,6 +960,14 @@ final class AmqpBroker {
                 consumer.channel.sink.send(new BasicCancel(consumer.channel.channel, consumer.tag, true));
             }
         }
+        if (queue.log != null && logStore != null) {
+            try {
+                logStore.deleteQueue(queue.name);
+            } catch (IOException failure) {
+                return failure;
+            }
+        }
+        return null;
     }
 
     private QueueState requireQueue(ChannelSession session, String name, AmqpMethod method) {
@@ -945,6 +980,18 @@ final class AmqpBroker {
         }
         requireQueueAccess(session, queue, method);
         return queue;
+    }
+
+    private static String resolveQueueName(ChannelSession session, String name, AmqpMethod method) {
+        if (!name.isEmpty()) {
+            return name;
+        }
+        if (session.lastDeclaredQueue == null) {
+            throw AmqpProtocolException.notAllowed(
+                    "empty queue name cannot be resolved because this channel has not declared a queue",
+                    method.classId(), method.methodId());
+        }
+        return session.lastDeclaredQueue;
     }
 
     private static void requireQueueAccess(ChannelSession session, QueueState queue, AmqpMethod method) {

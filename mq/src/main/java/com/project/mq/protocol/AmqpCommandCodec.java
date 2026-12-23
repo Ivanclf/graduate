@@ -198,6 +198,7 @@ public final class AmqpCommandCodec {
         }
         AmqpMethod method = found.get();
 
+        // All methods in AMQP class 10 (connection.*) share CONNECTION_START.classId().
         if (method.classId() == AmqpMethod.CONNECTION_START.classId() && frame.channel() != 0) {
             throw AmqpProtocolException.commandInvalid(
                     method.amqpName() + " must use connection channel 0", method.classId(), method.methodId());
@@ -574,11 +575,8 @@ public final class AmqpCommandCodec {
         }
 
         private boolean readBoolean() {
-            int flag = readOctet();
-            if (flag > 1) {
-                throw new IllegalArgumentException("table boolean must be 0 or 1, got " + flag);
-            }
-            return flag == 1;
+            // AMQP encodes booleans as an octet: zero is false and any nonzero value is true.
+            return readOctet() != 0;
         }
 
         void requireFullyConsumed(String methodName) {

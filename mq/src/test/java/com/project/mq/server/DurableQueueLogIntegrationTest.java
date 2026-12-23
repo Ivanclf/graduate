@@ -34,6 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -248,6 +249,43 @@ class DurableQueueLogIntegrationTest {
         assertDoesNotThrow(properties::validate, "raising the storage batch limit makes the same message legal");
         assertEquals(17_056_024L, AmqpBroker.requiredCapturedFrameBudget(16L * 1024 * 1024, 131_072),
                 "minimum budget accounts for the most conservative legal frame-max negotiation of 8192");
+    }
+
+    @Test
+    void deletingADurableQueueClosesAndRemovesItsLogSoRedeclarationStartsAFreshGeneration()
+            throws Exception {
+        Path root = tempDir.resolve("delete-generation");
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), store);
+            AmqpBroker.ChannelSession session = broker.openChannel(1, 1, new RecordingSink());
+            broker.declare(session, declare("ephemeral", true));
+            MessageContent old = message(1, header(1, null, 2), List.of(bytes("A")));
+            publish(broker, session, "ephemeral", old);
+
+            QueueLog first = store.openQueue("ephemeral");
+            Path directory = store.queueDirectory("ephemeral");
+            assertEquals(1, first.nextSequence());
+            assertEquals(1, broker.delete(session,
+                    new QueueDelete(1, 0, "ephemeral", false, false, false)));
+            assertThrows(IllegalStateException.class,
+                    () -> first.append(message(1, header(1, null, 2), List.of(bytes("x")))),
+                    "deleting the durable queue must close its live log writer");
+            try (Stream<Path> remaining = Files.list(directory)) {
+                assertEquals(List.of(".lock"), remaining.map(path -> path.getFileName().toString()).toList(),
+                        "deletion must discard the persisted generation and release its data files");
+            }
+
+            broker.declare(session, declare("ephemeral", true));
+            QueueLog replacement = store.openQueue("ephemeral");
+            assertNotSame(first, replacement);
+            MessageContent fresh = message(1, header(1, null, 2), List.of(bytes("B")));
+            publish(broker, session, "ephemeral", fresh);
+            assertEquals(1, replacement.nextSequence(),
+                    "a re-declared durable queue must not inherit the deleted queue's sequence");
+            assertEquals(fresh, replacement.read(0).orElseThrow().content(),
+                    "only the new generation may be visible after delete and re-declare");
+            assertTrue(replacement.read(1).isEmpty());
+        }
     }
 
     private static List<?> retainedFrames(AmqpBroker.ChannelSession session) throws Exception {

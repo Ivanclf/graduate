@@ -4,6 +4,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,6 +34,11 @@ import java.util.zip.CRC32C;
  * invalid batches at its end are removed as a whole; corruption in an older segment is
  * reported rather than silently deleting data. Sparse indexes are advisory and rebuilt
  * from data batches when missing, malformed or not exactly derived from the log.</p>
+ *
+ * <p>A queue directory has one active writer: construction holds an exclusive lock on
+ * {@code .lock} until {@link #close()}. A failed append is truncated back to its previous
+ * end and the append channel is reopened lazily on retry. If that rollback itself fails,
+ * the instance is poisoned and rejects further I/O until it is closed and reopened.</p>
  */
 public final class QueueLog implements AutoCloseable {
 
@@ -44,11 +51,15 @@ public final class QueueLog implements AutoCloseable {
     private static final int COUNT_OFFSET = 8;
     private static final int CRC_OFFSET = 12;
     private static final Pattern SEGMENT_NAME = Pattern.compile("\\d{20}\\.log");
+    private static final String LOCK_FILE_NAME = ".lock";
 
     private final Path directory;
     private final LogConfig config;
+    private final FileChannel lockChannel;
     private final List<Segment> segments = new ArrayList<>();
     private final RecoveryReport recoveryReport;
+    private FileLock writerLock;
+    private IOException poisoningFailure;
     private Segment active;
     private long nextSequence;
     private boolean closed;
@@ -57,14 +68,25 @@ public final class QueueLog implements AutoCloseable {
         this.directory = Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
         this.config = Objects.requireNonNull(config, "config");
         Files.createDirectories(this.directory);
-        Recovery recovery = recover();
-        this.segments.addAll(recovery.segments());
-        this.nextSequence = recovery.nextSequence();
-        this.recoveryReport = recovery.report();
-        this.active = recovery.active();
-        if (this.active != null) {
-            this.active.appendChannel = FileChannel.open(this.active.dataPath,
-                    StandardOpenOption.READ, StandardOpenOption.WRITE);
+        this.lockChannel = FileChannel.open(this.directory.resolve(LOCK_FILE_NAME),
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        boolean constructed = false;
+        try {
+            this.writerLock = tryAcquireWriterLock();
+            Recovery recovery = recover();
+            this.segments.addAll(recovery.segments());
+            this.nextSequence = recovery.nextSequence();
+            this.recoveryReport = recovery.report();
+            this.active = recovery.active();
+            if (this.active != null) {
+                this.active.appendChannel = FileChannel.open(this.active.dataPath,
+                        StandardOpenOption.READ, StandardOpenOption.WRITE);
+            }
+            constructed = true;
+        } finally {
+            if (!constructed) {
+                releaseWriterLockQuietly();
+            }
         }
     }
 
@@ -82,6 +104,7 @@ public final class QueueLog implements AutoCloseable {
      */
     public synchronized long appendBatch(List<MessageContent> messages) throws IOException {
         ensureOpen();
+        ensureNotPoisoned();
         Objects.requireNonNull(messages, "messages");
         if (messages.isEmpty()) {
             throw new IllegalArgumentException("a batch must contain at least one message");
@@ -107,7 +130,7 @@ public final class QueueLog implements AutoCloseable {
         IndexEntry newEntry = addIndex ? new IndexEntry(firstSequence, start) : null;
         long oldIndexSize = -1;
         try {
-            writeFullyAt(target.appendChannel, batch, start);
+            writeFullyAt(appendChannel(target), batch, start);
             if (newEntry != null) {
                 try {
                     oldIndexSize = Files.exists(target.indexPath) ? Files.size(target.indexPath) : -1;
@@ -140,10 +163,16 @@ public final class QueueLog implements AutoCloseable {
             target.unforced = true;
             return firstSequence;
         } catch (IOException | RuntimeException failure) {
+            boolean rollbackFailed = false;
             try {
-                target.appendChannel.truncate(start);
+                truncateAfterFailedAppend(target, start);
             } catch (IOException rollbackFailure) {
+                rollbackFailed = true;
                 failure.addSuppressed(rollbackFailure);
+            }
+            if (!created && !rollbackFailed && target.appendChannel != null
+                    && !target.appendChannel.isOpen()) {
+                target.appendChannel = null;
             }
             if (created) {
                 try {
@@ -159,6 +188,9 @@ public final class QueueLog implements AutoCloseable {
                     failure.addSuppressed(deleteFailure);
                 }
             }
+            if (rollbackFailed) {
+                markPoisoned(failure);
+            }
             throw failure;
         }
     }
@@ -169,6 +201,7 @@ public final class QueueLog implements AutoCloseable {
      */
     public synchronized Optional<StoredMessage> read(long sequence) throws IOException {
         ensureOpen();
+        ensureNotPoisoned();
         if (sequence < 0 || sequence >= nextSequence) {
             return Optional.empty();
         }
@@ -234,6 +267,7 @@ public final class QueueLog implements AutoCloseable {
      */
     public synchronized void forceData() throws IOException {
         ensureOpen();
+        ensureNotPoisoned();
         for (Segment segment : segments) {
             if (!segment.unforced) {
                 continue;
@@ -259,7 +293,24 @@ public final class QueueLog implements AutoCloseable {
             return;
         }
         closed = true;
-        closeAppendChannel();
+        IOException failure = null;
+        try {
+            closeAppendChannel();
+        } catch (IOException closeFailure) {
+            failure = closeFailure;
+        }
+        try {
+            releaseWriterLock();
+        } catch (IOException lockFailure) {
+            if (failure == null) {
+                failure = lockFailure;
+            } else {
+                failure.addSuppressed(lockFailure);
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     private void closeAppendChannel() throws IOException {
@@ -271,6 +322,90 @@ public final class QueueLog implements AutoCloseable {
         FileChannel channel = segment.appendChannel;
         segment.appendChannel = null;
         channel.close();
+    }
+
+    private FileChannel appendChannel(Segment target) throws IOException {
+        FileChannel channel = target.appendChannel;
+        if (channel == null) {
+            channel = FileChannel.open(target.dataPath,
+                    StandardOpenOption.READ, StandardOpenOption.WRITE);
+            target.appendChannel = channel;
+        }
+        return channel;
+    }
+
+    private void truncateAfterFailedAppend(Segment target, long start) throws IOException {
+        FileChannel channel = target.appendChannel;
+        if (channel != null && channel.isOpen()) {
+            channel.truncate(start);
+            channel.force(true);
+            return;
+        }
+        try (FileChannel reopened = FileChannel.open(target.dataPath, StandardOpenOption.WRITE)) {
+            reopened.truncate(start);
+            reopened.force(true);
+        }
+    }
+
+    private FileLock tryAcquireWriterLock() throws IOException {
+        FileLock acquired;
+        try {
+            acquired = lockChannel.tryLock();
+        } catch (OverlappingFileLockException alreadyLockedInThisJvm) {
+            throw new IOException("queue log is already open for writing: " + directory,
+                    alreadyLockedInThisJvm);
+        }
+        if (acquired == null) {
+            throw new IOException("queue log is already open for writing: " + directory);
+        }
+        return acquired;
+    }
+
+    private void releaseWriterLock() throws IOException {
+        FileLock lock = writerLock;
+        writerLock = null;
+        IOException failure = null;
+        if (lock != null) {
+            try {
+                lock.release();
+            } catch (IOException releaseFailure) {
+                failure = releaseFailure;
+            }
+        }
+        try {
+            lockChannel.close();
+        } catch (IOException closeFailure) {
+            if (failure == null) {
+                failure = closeFailure;
+            } else {
+                failure.addSuppressed(closeFailure);
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private void releaseWriterLockQuietly() {
+        try {
+            releaseWriterLock();
+        } catch (IOException ignored) {
+            // Preserve the constructor's primary failure.
+        }
+    }
+
+    private void ensureNotPoisoned() throws IOException {
+        if (poisoningFailure != null) {
+            throw new IOException("queue log is poisoned after a failed append rollback: " + directory,
+                    poisoningFailure);
+        }
+    }
+
+    private void markPoisoned(Throwable rollbackFailure) {
+        if (poisoningFailure == null) {
+            poisoningFailure = new IOException("queue log is poisoned after a failed append rollback: "
+                    + directory, rollbackFailure);
+        }
     }
 
     private void ensureOpen() {

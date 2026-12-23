@@ -538,9 +538,59 @@ class AmqpQueueMessagingHandlerTest {
         });
         withChannel(channel -> {
             send(channel, new BasicPublish(1, 0, "", "q", false, false));
+            byte[] truncatedBoolean = new byte[]{0x20, 0x00, 0, 0, 0, 3, 1, 'a', 't'};
+            send(channel, new AmqpFrame(AmqpFrameType.HEADER, 1,
+                    basicHeader(0, truncatedBoolean)));
+            assertTrue(assertFrameError(channel).replyText().contains("boolean"));
+        });
+        withChannel(channel -> {
+            send(channel, new BasicPublish(1, 0, "", "q", false, false));
             send(channel, new AmqpFrame(AmqpFrameType.HEADER, 1,
                     basicHeader(0, new byte[]{0, 0, (byte) 0xFF})));
             assertTrue(assertFrameError(channel).replyText().contains("trailing"));
+        });
+    }
+
+    @Test
+    void emptyQueueNameUsesTheLastQueueDeclaredOnThisChannelAndRejectsAnUndeclaredChannel() {
+        withChannel(channel -> {
+            send(channel, new QueuePurge(1, 0, "", false));
+            expectConnectionClose(channel, 530, "NOT-ALLOWED", AmqpMethod.QUEUE_PURGE);
+            acceptConnectionClose(channel);
+        });
+
+        withChannel(channel -> {
+            send(channel, new QueueDeclare(
+                    1, 0, "", false, false, true, false, false, Map.of()));
+            String generated = expect(channel, QueueDeclareOk.class).queue();
+
+            publish(channel, generated, "one", basicHeader(3, new byte[]{0, 0}));
+            send(channel, new QueuePurge(1, 0, "", false));
+            assertEquals(1, expect(channel, QueuePurgeOk.class).messageCount(),
+                    "empty purge name refers to the generated last-declared queue");
+
+            publish(channel, generated, "two", basicHeader(3, new byte[]{0, 0}));
+            send(channel, new BasicGet(1, 0, "", true));
+            BasicGetOk pulled = expect(channel, BasicGetOk.class);
+            assertEquals(generated, pulled.routingKey());
+            assertContent(channel, basicHeader(3, new byte[]{0, 0}), bytes("two"));
+
+            publish(channel, generated, "three", basicHeader(5, new byte[]{0, 0}));
+            send(channel, new BasicConsume(
+                    1, 0, "", "last-tag", false, true, false, false, Map.of()));
+            assertEquals("last-tag", expect(channel, BasicConsumeOk.class).consumerTag());
+            assertDelivery(channel, "last-tag", 2, false, generated, bytes("three"));
+            send(channel, new BasicCancel(1, "last-tag", false));
+            expect(channel, BasicCancelOk.class);
+
+            publish(channel, generated, "four", basicHeader(4, new byte[]{0, 0}));
+            send(channel, new QueueDelete(1, 0, "", false, false, false));
+            assertEquals(1, expect(channel, QueueDeleteOk.class).messageCount());
+            send(channel, new QueueDeclare(
+                    1, 0, generated, true, false, false, false, false, Map.of()));
+            expectChannelClose(channel, 404, "NOT-FOUND", 1, AmqpMethod.QUEUE_DECLARE);
+            acceptChannelClose(channel, 1);
+            assertTrue(channel.isActive());
         });
     }
 
@@ -1473,13 +1523,23 @@ class AmqpQueueMessagingHandlerTest {
     }
 
     private static byte[] headerWithLargeTable(int tableBytes) {
+        // One valid string entry: shortstr key "x" (2 B), tag 'S' (1 B), uint32 length (4 B),
+        // then the remaining bytes as the string value.
+        int stringBytes = tableBytes - 7;
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         writeShort(out, 0x2000); // only the headers field is present
         out.write((tableBytes >>> 24) & 0xFF);
         out.write((tableBytes >>> 16) & 0xFF);
         out.write((tableBytes >>> 8) & 0xFF);
         out.write(tableBytes & 0xFF);
-        out.writeBytes(new byte[tableBytes]);
+        out.write(1);
+        out.write('x');
+        out.write('S');
+        out.write((stringBytes >>> 24) & 0xFF);
+        out.write((stringBytes >>> 16) & 0xFF);
+        out.write((stringBytes >>> 8) & 0xFF);
+        out.write(stringBytes & 0xFF);
+        out.writeBytes(new byte[stringBytes]);
         return basicHeader(10, out.toByteArray());
     }
 

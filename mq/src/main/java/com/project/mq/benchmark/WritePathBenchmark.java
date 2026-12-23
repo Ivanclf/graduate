@@ -14,7 +14,6 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -22,15 +21,18 @@ import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 
 /**
  * T06 storage write-path and flush-strategy benchmark.
  *
  * <p>All variants append the same complete AMQP content message through {@link QueueLog}.
- * The only intentional differences are how many messages share one write batch and how
- * many callers share one {@link QueueLog#forceData()} call. The page-cache-only variant is a
- * non-durable reference that skips the force; it is not one of the three durable policies.</p>
+ * The three requested durable policies are per-record, fixed batch, and group commit.
+ * Concurrent-per-record controls use the same C producers, workset, and closed-loop timing
+ * as group commit but call {@code appendBatch([message]) + forceData()} directly without
+ * a coordinator. The page-cache-only variant is a non-durable reference that skips the
+ * force; it is not one of the durable policies.</p>
  *
  * <p>Run with {@code java -cp target/classes com.project.mq.benchmark.WritePathBenchmark
  * --output DIR --data DIR --label LABEL [--rounds N --appends-per-producer N]}. For
@@ -52,6 +54,9 @@ public final class WritePathBenchmark {
             new Variant(Kind.BATCH, 8),
             new Variant(Kind.BATCH, 32),
             new Variant(Kind.BATCH, 128),
+            new Variant(Kind.CONCURRENT_PER_RECORD, 8),
+            new Variant(Kind.CONCURRENT_PER_RECORD, 32),
+            new Variant(Kind.CONCURRENT_PER_RECORD, 128),
             new Variant(Kind.GROUP_COMMIT, 8),
             new Variant(Kind.GROUP_COMMIT, 32),
             new Variant(Kind.GROUP_COMMIT, 128),
@@ -156,6 +161,9 @@ public final class WritePathBenchmark {
         if (variant.kind == Kind.GROUP_COMMIT) {
             return runGroupCommit(directory, variant, appendsPerProducer, message);
         }
+        if (variant.kind == Kind.CONCURRENT_PER_RECORD) {
+            return runConcurrentPerRecord(directory, variant, appendsPerProducer, message);
+        }
         return runSequential(directory, variant, appendsPerProducer, message);
     }
 
@@ -167,7 +175,7 @@ public final class WritePathBenchmark {
             throw new IllegalArgumentException("too many messages in one round: " + totalLong);
         }
         int totalMessages = (int) totalLong;
-        List<MessageContent> batch = Collections.nCopies(batchSize, message);
+        List<MessageContent> batch = new ArrayList<>(batchSize);
         long[] latencies = new long[totalMessages];
         long elapsed;
         try (QueueLog log = new QueueLog(directory, benchmarkConfig())) {
@@ -175,8 +183,11 @@ public final class WritePathBenchmark {
             long done = start;
             for (int group = 0; group < appendsPerProducer; group++) {
                 int base = group * batchSize;
+                batch.clear();
                 for (int i = 0; i < batchSize; i++) {
+                    // The handoff time is when this message enters the producer's batch buffer.
                     latencies[base + i] = System.nanoTime();
+                    batch.add(message);
                 }
                 log.appendBatch(batch);
                 if (variant.kind != Kind.PAGE_CACHE) {
@@ -272,6 +283,90 @@ public final class WritePathBenchmark {
                     producer * appendsPerProducer, appendsPerProducer);
         }
         return new RunResult(variant, totalMessages, groups, groups, elapsed, latencies);
+    }
+
+    /**
+     * Concurrency control: C producers use the same workset and start gate as group commit,
+     * but a fair lock serializes one single-message append plus its own force at a time.
+     * No group coordinator or shared wake-up exists in this variant. Fair admission avoids
+     * turning the control into a monitor-barging tail-latency stress test.
+     */
+    private static RunResult runConcurrentPerRecord(Path directory, Variant variant,
+                                                    int appendsPerProducer, MessageContent message)
+            throws Exception {
+        int producers = variant.parameter;
+        long totalLong = (long) producers * appendsPerProducer;
+        if (totalLong > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("too many messages in one round: " + totalLong);
+        }
+        int totalMessages = (int) totalLong;
+        long[][] producerLatencies = new long[producers][appendsPerProducer];
+        long[] finishedAt = new long[producers];
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch ready = new CountDownLatch(producers);
+        CountDownLatch start = new CountDownLatch(1);
+        Thread[] threads = new Thread[producers];
+        List<MessageContent> single = List.of(message);
+        ReentrantLock admission = new ReentrantLock(true);
+        long elapsed;
+        try (QueueLog log = new QueueLog(directory, benchmarkConfig())) {
+            for (int producer = 0; producer < producers; producer++) {
+                int index = producer;
+                threads[producer] = new Thread(() -> {
+                    try {
+                        ready.countDown();
+                        start.await();
+                        long[] ownLatencies = producerLatencies[index];
+                        for (int iteration = 0; iteration < appendsPerProducer; iteration++) {
+                            long submitted = System.nanoTime();
+                            admission.lockInterruptibly();
+                            try {
+                                log.appendBatch(single);
+                                log.forceData();
+                            } finally {
+                                admission.unlock();
+                            }
+                            ownLatencies[iteration] = System.nanoTime() - submitted;
+                        }
+                        finishedAt[index] = System.nanoTime();
+                    } catch (Throwable producerFailure) {
+                        failure.compareAndSet(null, producerFailure);
+                    }
+                }, "t06-concurrent-producer-" + producer);
+                threads[producer].setDaemon(true);
+                threads[producer].start();
+            }
+            if (!ready.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("concurrent producer threads did not become ready");
+            }
+            long startNanos = System.nanoTime();
+            start.countDown();
+            for (Thread thread : threads) {
+                thread.join(120_000);
+                if (thread.isAlive()) {
+                    throw new IllegalStateException("concurrent producer did not finish: " + thread.getName());
+                }
+            }
+            Throwable failed = failure.get();
+            if (failed != null) {
+                if (failed instanceof Exception exception) {
+                    throw exception;
+                }
+                throw new IllegalStateException("concurrent producer failed", failed);
+            }
+            if (log.nextSequence() != totalMessages) {
+                throw new IllegalStateException("concurrent per-record sequence " + log.nextSequence()
+                        + " does not match messages " + totalMessages);
+            }
+            long endNanos = Arrays.stream(finishedAt).max().orElseThrow();
+            elapsed = endNanos - startNanos;
+        }
+        long[] latencies = new long[totalMessages];
+        for (int producer = 0; producer < producers; producer++) {
+            System.arraycopy(producerLatencies[producer], 0, latencies,
+                    producer * appendsPerProducer, appendsPerProducer);
+        }
+        return new RunResult(variant, totalMessages, totalMessages, totalMessages, elapsed, latencies);
     }
 
     private static void verifyRecovered(Path directory, RunResult result, MessageContent expected)
@@ -404,7 +499,7 @@ public final class WritePathBenchmark {
                 "warmupRoundsPerVariant=1",
                 "appendsPerProducer=" + appendsPerProducer,
                 "appendsPerProducerMeaning=per round: appendBatch calls for sequential variants; "
-                        + "append calls by each of the C producers for group commit",
+                        + "append calls by each of the C producers for concurrent-per-record and group commit",
                 "bodyBytes=" + BODY_BYTES,
                 "messageWireBytes=" + MESSAGE_WIRE_BYTES,
                 "batchEnvelopeBytes=" + BATCH_ENVELOPE_BYTES,
@@ -413,7 +508,10 @@ public final class WritePathBenchmark {
                 "variants=" + VARIANTS.stream().map(Variant::id).toList(),
                 "forceCall=FileChannel.force(true) on dirty data segments",
                 "durableField=true means completion after forceData; indexes and directory entries are not forced",
-                "latency=producer hand-off to forceData completion; nearest-rank percentiles",
+                "latency=producer hand-off to forceData completion; fixed batches timestamp each message "
+                        + "when it enters the batch; nearest-rank percentiles",
+                "concurrentPerRecordControl=C producers share a fair ReentrantLock for one append plus "
+                        + "its own forceData, with no group coordinator",
                 "throughput=successfully appended and acknowledged messages divided by round wall time");
     }
 
@@ -429,7 +527,7 @@ public final class WritePathBenchmark {
     }
 
     private enum Kind {
-        PER_RECORD, BATCH, GROUP_COMMIT, PAGE_CACHE
+        PER_RECORD, BATCH, CONCURRENT_PER_RECORD, GROUP_COMMIT, PAGE_CACHE
     }
 
     private record Variant(Kind kind, int parameter) {
@@ -437,6 +535,7 @@ public final class WritePathBenchmark {
             return switch (kind) {
                 case PER_RECORD -> "per-record";
                 case BATCH -> "batch";
+                case CONCURRENT_PER_RECORD -> "concurrent-per-record";
                 case GROUP_COMMIT -> "group-commit";
                 case PAGE_CACHE -> "page-cache-only";
             };

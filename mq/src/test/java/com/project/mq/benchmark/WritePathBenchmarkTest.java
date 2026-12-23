@@ -25,7 +25,7 @@ class WritePathBenchmarkTest {
 
         List<String> raw = Files.readAllLines(output.resolve("raw-rounds.csv"));
         List<String> summary = Files.readAllLines(output.resolve("summary.csv"));
-        assertEquals(9, raw.size(), "header plus eight variants");
+        assertEquals(12, raw.size(), "header plus eleven variants including the concurrency controls");
         assertEquals(raw.size(), summary.size(), "one summary row per raw variant for a single round");
         assertTrue(raw.get(0).startsWith("strategy,parameter,durable,round,messages,"));
         String rawBody = String.join("\n", raw);
@@ -33,6 +33,9 @@ class WritePathBenchmarkTest {
         assertTrue(rawBody.contains("batch,8,true,"));
         assertTrue(rawBody.contains("batch,32,true,"));
         assertTrue(rawBody.contains("batch,128,true,"));
+        assertTrue(rawBody.contains("concurrent-per-record,8,true,"));
+        assertTrue(rawBody.contains("concurrent-per-record,32,true,"));
+        assertTrue(rawBody.contains("concurrent-per-record,128,true,"));
         assertTrue(rawBody.contains("group-commit,8,true,"));
         assertTrue(rawBody.contains("group-commit,32,true,"));
         assertTrue(rawBody.contains("group-commit,128,true,"));
@@ -41,6 +44,8 @@ class WritePathBenchmarkTest {
         assertTrue(metadata.contains("label=unit-test"));
         assertTrue(metadata.contains("appendsPerProducer=8"));
         assertTrue(metadata.contains("durableField=true means completion after forceData"));
+        assertTrue(metadata.contains("fixed batches timestamp each message when it enters the batch"),
+                "fixed-batch latency must be defined from per-message handoff, not after the batch is collected");
 
         String[] rawHeader = raw.get(0).split(",");
         String[] summaryHeader = summary.get(0).split(",");
