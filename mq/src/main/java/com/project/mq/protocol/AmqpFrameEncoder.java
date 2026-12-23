@@ -1,0 +1,49 @@
+package com.project.mq.protocol;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.handler.codec.MessageToByteEncoder;
+
+import java.util.Objects;
+
+/**
+ * Netty outbound encoder for complete AMQP frames.
+ *
+ * <p>The configured maximum is the total on-wire frame size, including the 8-byte framing
+ * overhead, matching AMQP's frame-max negotiation semantics.</p>
+ */
+public final class AmqpFrameEncoder extends MessageToByteEncoder<AmqpFrame> {
+
+    private final int maxFrameSize;
+
+    public AmqpFrameEncoder() {
+        this(AmqpConstants.DEFAULT_FRAME_MAX);
+    }
+
+    public AmqpFrameEncoder(int maxFrameSize) {
+        if (maxFrameSize < AmqpConstants.FRAME_OVERHEAD) {
+            throw new IllegalArgumentException("maxFrameSize must be at least "
+                    + AmqpConstants.FRAME_OVERHEAD + ", got " + maxFrameSize);
+        }
+        this.maxFrameSize = maxFrameSize;
+    }
+
+    public int maxFrameSize() {
+        return maxFrameSize;
+    }
+
+    @Override
+    protected void encode(ChannelHandlerContext context, AmqpFrame frame, ByteBuf out) {
+        Objects.requireNonNull(frame, "frame");
+        if (frame.wireSize() > maxFrameSize) {
+            throw FrameProtocolException.frameError("Outbound frame payload size "
+                    + frame.payloadSize() + " exceeds max payload " + (maxFrameSize - AmqpConstants.FRAME_OVERHEAD)
+                    + " for frame-max " + maxFrameSize);
+        }
+        out.writeByte(frame.type().wireValue());
+        out.writeShort(frame.channel());
+        out.writeInt(frame.payloadSize());
+        out.writeBytes(frame.payload());
+        out.writeByte(AmqpConstants.FRAME_END);
+    }
+}
