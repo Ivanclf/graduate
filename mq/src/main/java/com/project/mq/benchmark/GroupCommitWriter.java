@@ -20,12 +20,18 @@ import java.util.Objects;
  *
  * <p>This is the benchmark's storage-level implementation. It does not publish AMQP
  * confirmations or run on the broker's network path (those boundaries are T08's concern).</p>
+ *
+ * <p>Once {@link #append(MessageContent)} is called, the request is not cancellable:
+ * interrupting a waiting caller is remembered and reasserted before the method returns or
+ * reports an I/O failure, but it does not withdraw an accepted request. The caller therefore
+ * always learns the request's durable sequence or its failure; release is not an ambiguous
+ * outcome that invites a duplicate retry.</p>
  */
 public final class GroupCommitWriter implements AutoCloseable {
 
     public static final int DEFAULT_MAX_GROUP_MESSAGES = 1024;
 
-    private final QueueLog log;
+    private final BatchFlusher flusher;
     private final int maxGroupMessages;
     private final Object monitor = new Object();
     private final ArrayDeque<Request> pending = new ArrayDeque<>();
@@ -40,7 +46,12 @@ public final class GroupCommitWriter implements AutoCloseable {
     }
 
     public GroupCommitWriter(QueueLog log, int maxGroupMessages) {
-        this.log = Objects.requireNonNull(log, "log");
+        this(queueLogFlusher(Objects.requireNonNull(log, "log")), maxGroupMessages);
+    }
+
+    /** Package-private seam used by deterministic tests; production callers use a QueueLog. */
+    GroupCommitWriter(BatchFlusher flusher, int maxGroupMessages) {
+        this.flusher = Objects.requireNonNull(flusher, "flusher");
         if (maxGroupMessages < 1) {
             throw new IllegalArgumentException("maxGroupMessages must be positive: " + maxGroupMessages);
         }
@@ -55,21 +66,32 @@ public final class GroupCommitWriter implements AutoCloseable {
      *
      * @return the zero-based log sequence assigned to this message
      */
-    public long append(MessageContent message) throws IOException, InterruptedException {
+    public long append(MessageContent message) throws IOException {
         Objects.requireNonNull(message, "message");
         Request request = new Request(message);
-        synchronized (monitor) {
-            if (!accepting) {
-                throw new IllegalStateException("group commit writer is closed");
-            }
-            throwIfFailed();
-            pending.addLast(request);
-            monitor.notifyAll();
-            while (!request.completed) {
+        boolean interrupted = false;
+        try {
+            synchronized (monitor) {
+                if (!accepting) {
+                    throw new IllegalStateException("group commit writer is closed");
+                }
                 throwIfFailed();
-                monitor.wait();
+                pending.addLast(request);
+                monitor.notifyAll();
+                while (!request.completed) {
+                    throwIfFailed();
+                    try {
+                        monitor.wait();
+                    } catch (InterruptedException interruption) {
+                        interrupted = true;
+                    }
+                }
+                return request.sequence;
             }
-            return request.sequence;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -87,16 +109,27 @@ public final class GroupCommitWriter implements AutoCloseable {
 
     /**
      * Stops accepting new calls, lets the coordinator drain already accepted requests, and
-     * waits for it to stop. Idempotent. A failed coordinator stops immediately.
+     * waits for it to stop. Idempotent. A failed coordinator stops immediately. An interrupt
+     * while waiting for the coordinator is delayed and reasserted before this method returns.
      */
     @Override
-    public void close() throws InterruptedException {
+    public void close() {
         synchronized (monitor) {
             accepting = false;
             monitor.notifyAll();
         }
         if (Thread.currentThread() != coordinator) {
-            coordinator.join();
+            boolean interrupted = false;
+            while (coordinator.isAlive()) {
+                try {
+                    coordinator.join();
+                } catch (InterruptedException interruption) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -128,8 +161,7 @@ public final class GroupCommitWriter implements AutoCloseable {
                 for (Request request : group) {
                     messages.add(request.message);
                 }
-                long firstSequence = log.appendBatch(messages);
-                log.forceData();
+                long firstSequence = flusher.appendAndForce(messages);
                 synchronized (monitor) {
                     for (int i = 0; i < group.size(); i++) {
                         Request request = group.get(i);
@@ -154,6 +186,19 @@ public final class GroupCommitWriter implements AutoCloseable {
         if (failure != null) {
             throw new IOException("group commit failed: " + failure, failure);
         }
+    }
+
+    private static BatchFlusher queueLogFlusher(QueueLog log) {
+        return messages -> {
+            long firstSequence = log.appendBatch(messages);
+            log.forceData();
+            return firstSequence;
+        };
+    }
+
+    @FunctionalInterface
+    interface BatchFlusher {
+        long appendAndForce(List<MessageContent> messages) throws IOException;
     }
 
     private static final class Request {

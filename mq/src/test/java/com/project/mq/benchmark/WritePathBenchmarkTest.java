@@ -5,7 +5,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -35,7 +37,51 @@ class WritePathBenchmarkTest {
         assertTrue(rawBody.contains("group-commit,32,true,"));
         assertTrue(rawBody.contains("group-commit,128,true,"));
         assertTrue(rawBody.contains("page-cache-only,1,false,"));
-        assertTrue(Files.readString(output.resolve("metadata.txt")).contains("label=unit-test"));
+        String metadata = Files.readString(output.resolve("metadata.txt"));
+        assertTrue(metadata.contains("label=unit-test"));
+        assertTrue(metadata.contains("appendsPerProducer=8"));
+        assertTrue(metadata.contains("durableField=true means completion after forceData"));
+
+        String[] rawHeader = raw.get(0).split(",");
+        String[] summaryHeader = summary.get(0).split(",");
+        Map<String, Integer> rawColumns = columns(rawHeader);
+        Map<String, Integer> summaryColumns = columns(summaryHeader);
+        for (int i = 1; i < raw.size(); i++) {
+            String[] round = raw.get(i).split(",");
+            String[] aggregate = summary.get(i).split(",");
+            assertEquals(rawHeader.length, round.length);
+            assertEquals(summaryHeader.length, aggregate.length);
+            assertEquals(value(round, rawColumns, "strategy"), value(aggregate, summaryColumns, "strategy"));
+            assertEquals(value(round, rawColumns, "parameter"), value(aggregate, summaryColumns, "parameter"));
+            long messages = Long.parseLong(value(round, rawColumns, "messages"));
+            long batches = Long.parseLong(value(round, rawColumns, "write_batches"));
+            long fsyncCalls = Long.parseLong(value(round, rawColumns, "fsync_calls"));
+            boolean forced = Boolean.parseBoolean(value(round, rawColumns, "durable"));
+            assertEquals(messages, Long.parseLong(value(aggregate, summaryColumns, "messages_total")));
+            assertEquals(batches, Long.parseLong(value(aggregate, summaryColumns, "write_batches_total")));
+            assertEquals(fsyncCalls, Long.parseLong(value(aggregate, summaryColumns, "fsync_calls_total")));
+            assertEquals(fsyncCalls, forced ? batches : 0);
+            assertEquals((double) messages / batches,
+                    Double.parseDouble(value(round, rawColumns, "avg_batch_messages")), 1e-6);
+            assertEquals(messages * 1_000_000_000.0 / Long.parseLong(value(round, rawColumns, "elapsed_ns")),
+                    Double.parseDouble(value(round, rawColumns, "throughput_msg_s")), 0.06);
+            assertEquals(Double.parseDouble(value(round, rawColumns, "throughput_msg_s")),
+                    Double.parseDouble(value(aggregate, summaryColumns, "throughput_msg_s_median")), 0.06);
+            assertEquals(Double.parseDouble(value(round, rawColumns, "p99_ms")),
+                    Double.parseDouble(value(aggregate, summaryColumns, "p99_ms_pooled")), 0.0001);
+        }
         assertFalse(Files.exists(tempDir.resolve("data")), "temporary benchmark data must be cleaned");
+    }
+
+    private static Map<String, Integer> columns(String[] header) {
+        Map<String, Integer> result = new HashMap<>();
+        for (int i = 0; i < header.length; i++) {
+            result.put(header[i], i);
+        }
+        return result;
+    }
+
+    private static String value(String[] row, Map<String, Integer> columns, String name) {
+        return row[columns.get(name)];
     }
 }

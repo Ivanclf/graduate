@@ -33,13 +33,14 @@ import java.util.stream.Stream;
  * non-durable reference that skips the force; it is not one of the three durable policies.</p>
  *
  * <p>Run with {@code java -cp target/classes com.project.mq.benchmark.WritePathBenchmark
- * --output DIR --data DIR --label LABEL [--rounds N --commits N]}. No third-party library
- * is used.</p>
+ * --output DIR --data DIR --label LABEL [--rounds N --appends-per-producer N]}. For
+ * sequential variants the single producer makes N append calls per round; for group commit
+ * each of the C producers makes N appends.</p>
  */
 public final class WritePathBenchmark {
 
     static final int DEFAULT_ROUNDS = 7;
-    static final int DEFAULT_COMMITS_PER_ROUND = 1024;
+    static final int DEFAULT_APPENDS_PER_PRODUCER = 1024;
     static final int BODY_BYTES = 256;
     static final int MESSAGE_WIRE_BYTES = 287;
     static final int BATCH_ENVELOPE_BYTES = QueueLog.BATCH_HEADER_BYTES;
@@ -71,15 +72,15 @@ public final class WritePathBenchmark {
         Options options = Options.parse(args);
         if (options.help) {
             System.out.println("Usage: WritePathBenchmark --output DIR --data DIR --label LABEL "
-                    + "[--rounds N] [--commits N]");
+                    + "[--rounds N] [--appends-per-producer N]");
             return;
         }
         run(options.outputDirectory, options.dataDirectory, options.label, options.rounds,
-                options.commitsPerRound);
+                options.appendsPerProducer);
     }
 
     static void run(Path outputDirectory, Path dataDirectory, String label, int rounds,
-                    int commitsPerRound) throws Exception {
+                    int appendsPerProducer) throws Exception {
         Objects.requireNonNull(outputDirectory, "outputDirectory");
         Objects.requireNonNull(dataDirectory, "dataDirectory");
         if (label == null || label.isBlank()) {
@@ -88,8 +89,8 @@ public final class WritePathBenchmark {
         if (rounds < 1) {
             throw new IllegalArgumentException("rounds must be positive: " + rounds);
         }
-        if (commitsPerRound < 1) {
-            throw new IllegalArgumentException("commits must be positive: " + commitsPerRound);
+        if (appendsPerProducer < 1) {
+            throw new IllegalArgumentException("appendsPerProducer must be positive: " + appendsPerProducer);
         }
         Files.createDirectories(outputDirectory);
         boolean rootExisted = Files.exists(dataDirectory);
@@ -103,12 +104,12 @@ public final class WritePathBenchmark {
 
         StringBuilder rawCsv = new StringBuilder(RAW_HEADER).append('\n');
         StringBuilder summaryCsv = new StringBuilder(SUMMARY_HEADER).append('\n');
-        System.out.printf(Locale.ROOT, "T06 benchmark label=%s rounds=%d commitsPerRound=%d bodyBytes=%d%n",
-                label, rounds, commitsPerRound, BODY_BYTES);
+        System.out.printf(Locale.ROOT, "T06 benchmark label=%s rounds=%d appendsPerProducer=%d bodyBytes=%d%n",
+                label, rounds, appendsPerProducer, BODY_BYTES);
         try {
             for (Variant variant : VARIANTS) {
                 Path warmupDirectory = session.resolve("warmup-" + variant.id());
-                RunResult warmup = execute(warmupDirectory, variant, commitsPerRound, message);
+                RunResult warmup = execute(warmupDirectory, variant, appendsPerProducer, message);
                 verifyRecovered(warmupDirectory, warmup, message);
                 deleteRecursively(warmupDirectory);
                 LatencyStatistics warmStats = LatencyStatistics.of(warmup.latenciesNs);
@@ -120,7 +121,7 @@ public final class WritePathBenchmark {
                 List<RoundRow> rows = new ArrayList<>();
                 for (int round = 1; round <= rounds; round++) {
                     Path roundDirectory = session.resolve(variant.id() + "-round-" + round);
-                    RunResult result = execute(roundDirectory, variant, commitsPerRound, message);
+                    RunResult result = execute(roundDirectory, variant, appendsPerProducer, message);
                     verifyRecovered(roundDirectory, result, message);
                     deleteRecursively(roundDirectory);
                     LatencyStatistics statistics = LatencyStatistics.of(result.latenciesNs);
@@ -138,7 +139,7 @@ public final class WritePathBenchmark {
 
             Files.writeString(outputDirectory.resolve("raw-rounds.csv"), rawCsv);
             Files.writeString(outputDirectory.resolve("summary.csv"), summaryCsv);
-            Files.writeString(outputDirectory.resolve("metadata.txt"), metadata(label, rounds, commitsPerRound));
+            Files.writeString(outputDirectory.resolve("metadata.txt"), metadata(label, rounds, appendsPerProducer));
             System.out.println("SUMMARY_BEGIN");
             System.out.print(summaryCsv);
             System.out.println("SUMMARY_END");
@@ -150,18 +151,18 @@ public final class WritePathBenchmark {
         }
     }
 
-    private static RunResult execute(Path directory, Variant variant, int commitsPerRound,
+    private static RunResult execute(Path directory, Variant variant, int appendsPerProducer,
                                      MessageContent message) throws Exception {
         if (variant.kind == Kind.GROUP_COMMIT) {
-            return runGroupCommit(directory, variant, commitsPerRound, message);
+            return runGroupCommit(directory, variant, appendsPerProducer, message);
         }
-        return runSequential(directory, variant, commitsPerRound, message);
+        return runSequential(directory, variant, appendsPerProducer, message);
     }
 
-    private static RunResult runSequential(Path directory, Variant variant, int commitsPerRound,
+    private static RunResult runSequential(Path directory, Variant variant, int appendsPerProducer,
                                            MessageContent message) throws Exception {
         int batchSize = variant.parameter;
-        long totalLong = (long) commitsPerRound * batchSize;
+        long totalLong = (long) appendsPerProducer * batchSize;
         if (totalLong > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("too many messages in one round: " + totalLong);
         }
@@ -172,7 +173,7 @@ public final class WritePathBenchmark {
         try (QueueLog log = new QueueLog(directory, benchmarkConfig())) {
             long start = System.nanoTime();
             long done = start;
-            for (int group = 0; group < commitsPerRound; group++) {
+            for (int group = 0; group < appendsPerProducer; group++) {
                 int base = group * batchSize;
                 for (int i = 0; i < batchSize; i++) {
                     latencies[base + i] = System.nanoTime();
@@ -192,19 +193,19 @@ public final class WritePathBenchmark {
             }
             elapsed = done - start;
         }
-        long fsyncCalls = variant.kind == Kind.PAGE_CACHE ? 0 : commitsPerRound;
-        return new RunResult(variant, totalMessages, commitsPerRound, fsyncCalls, elapsed, latencies);
+        long fsyncCalls = variant.kind == Kind.PAGE_CACHE ? 0 : appendsPerProducer;
+        return new RunResult(variant, totalMessages, appendsPerProducer, fsyncCalls, elapsed, latencies);
     }
 
-    private static RunResult runGroupCommit(Path directory, Variant variant, int iterationsPerProducer,
+    private static RunResult runGroupCommit(Path directory, Variant variant, int appendsPerProducer,
                                             MessageContent message) throws Exception {
         int producers = variant.parameter;
-        long totalLong = (long) producers * iterationsPerProducer;
+        long totalLong = (long) producers * appendsPerProducer;
         if (totalLong > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("too many messages in one round: " + totalLong);
         }
         int totalMessages = (int) totalLong;
-        long[][] producerLatencies = new long[producers][iterationsPerProducer];
+        long[][] producerLatencies = new long[producers][appendsPerProducer];
         long[] finishedAt = new long[producers];
         AtomicReference<Throwable> failure = new AtomicReference<>();
         CountDownLatch ready = new CountDownLatch(producers);
@@ -222,7 +223,7 @@ public final class WritePathBenchmark {
                         ready.countDown();
                         start.await();
                         long[] ownLatencies = producerLatencies[index];
-                        for (int iteration = 0; iteration < iterationsPerProducer; iteration++) {
+                        for (int iteration = 0; iteration < appendsPerProducer; iteration++) {
                             long submitted = System.nanoTime();
                             writer.append(message);
                             ownLatencies[iteration] = System.nanoTime() - submitted;
@@ -268,7 +269,7 @@ public final class WritePathBenchmark {
         long[] latencies = new long[totalMessages];
         for (int producer = 0; producer < producers; producer++) {
             System.arraycopy(producerLatencies[producer], 0, latencies,
-                    producer * iterationsPerProducer, iterationsPerProducer);
+                    producer * appendsPerProducer, appendsPerProducer);
         }
         return new RunResult(variant, totalMessages, groups, groups, elapsed, latencies);
     }
@@ -389,7 +390,7 @@ public final class WritePathBenchmark {
         return String.format(Locale.ROOT, "%." + digits + "f", value);
     }
 
-    private static String metadata(String label, int rounds, int commitsPerRound) {
+    private static String metadata(String label, int rounds, int appendsPerProducer) {
         return String.join(System.lineSeparator(),
                 "label=" + label,
                 "timestamp=" + Instant.now(),
@@ -401,7 +402,9 @@ public final class WritePathBenchmark {
                 "availableProcessors=" + Runtime.getRuntime().availableProcessors(),
                 "rounds=" + rounds,
                 "warmupRoundsPerVariant=1",
-                "commitsPerRound=" + commitsPerRound,
+                "appendsPerProducer=" + appendsPerProducer,
+                "appendsPerProducerMeaning=per round: appendBatch calls for sequential variants; "
+                        + "append calls by each of the C producers for group commit",
                 "bodyBytes=" + BODY_BYTES,
                 "messageWireBytes=" + MESSAGE_WIRE_BYTES,
                 "batchEnvelopeBytes=" + BATCH_ENVELOPE_BYTES,
@@ -409,7 +412,8 @@ public final class WritePathBenchmark {
                 "indexIntervalBytes=" + INDEX_INTERVAL_BYTES,
                 "variants=" + VARIANTS.stream().map(Variant::id).toList(),
                 "forceCall=FileChannel.force(true) on dirty data segments",
-                "latency=producer hand-off to durable completion; nearest-rank percentiles",
+                "durableField=true means completion after forceData; indexes and directory entries are not forced",
+                "latency=producer hand-off to forceData completion; nearest-rank percentiles",
                 "throughput=successfully appended and acknowledged messages divided by round wall time");
     }
 
@@ -459,7 +463,7 @@ public final class WritePathBenchmark {
         private Path dataDirectory = Path.of(System.getProperty("java.io.tmpdir"), "t06-write-benchmark");
         private String label = System.getProperty("os.name", "unknown");
         private int rounds = DEFAULT_ROUNDS;
-        private int commitsPerRound = DEFAULT_COMMITS_PER_ROUND;
+        private int appendsPerProducer = DEFAULT_APPENDS_PER_PRODUCER;
         private boolean help;
 
         private static Options parse(String[] args) {
@@ -471,7 +475,8 @@ public final class WritePathBenchmark {
                     case "--data" -> options.dataDirectory = Path.of(value(args, ++i, arg));
                     case "--label" -> options.label = value(args, ++i, arg);
                     case "--rounds" -> options.rounds = Integer.parseInt(value(args, ++i, arg));
-                    case "--commits" -> options.commitsPerRound = Integer.parseInt(value(args, ++i, arg));
+                    case "--appends-per-producer" ->
+                            options.appendsPerProducer = Integer.parseInt(value(args, ++i, arg));
                     case "--help", "-h" -> options.help = true;
                     default -> throw new IllegalArgumentException("unknown option: " + arg);
                 }
