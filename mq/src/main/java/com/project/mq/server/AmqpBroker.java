@@ -384,7 +384,8 @@ final class AmqpBroker {
                 try {
                     log = logStore.openQueue(name);
                 } catch (IOException failure) {
-                    throw new IllegalStateException("cannot open durable queue log for '" + name + "'", failure);
+                    throw AmqpProtocolException.internalError(
+                            "cannot open durable queue log for '" + name + "'");
                 }
             }
             queue = new QueueState(name, command.durable(), command.exclusive(), command.autoDelete(),
@@ -639,8 +640,8 @@ final class AmqpBroker {
             try {
                 queue.log.append(new MessageContent(pending.contentFrames));
             } catch (IOException failure) {
-                throw new IllegalStateException("cannot append persistent message to durable queue '"
-                        + queue.name + "'", failure);
+                throw AmqpProtocolException.internalError(
+                        "cannot append persistent message to durable queue '" + queue.name + "'");
             }
         }
         queue.ready.addLast(message);

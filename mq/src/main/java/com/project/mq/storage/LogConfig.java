@@ -3,6 +3,8 @@ package com.project.mq.storage;
 /**
  * Bounds for the T05 prototype segment log. Segment rollover happens only between
  * batches; a single batch larger than the threshold may exceed it rather than be split.
+ * {@code maxBatchBytes} limits newly encoded batches only; it is not a validity bound for
+ * batches that were accepted and persisted under an earlier configuration.
  */
 public record LogConfig(long maxSegmentBytes, long indexIntervalBytes, int maxBatchBytes) {
 

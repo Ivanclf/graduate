@@ -306,17 +306,20 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
     private void handleTuneOk(ChannelHandlerContext context, AmqpCommand.ConnectionTuneOk tuneOk) {
         requireState(State.AWAIT_TUNE_OK, tuneOk.method());
-        if (tuneOk.channelMax() == 0 || tuneOk.channelMax() > properties.getChannelMax()) {
+        if (tuneOk.channelMax() > properties.getChannelMax()) {
             throw tuneInvalid("channel-max " + tuneOk.channelMax()
-                    + " is outside server proposal 1.." + properties.getChannelMax());
+                    + " exceeds server proposal " + properties.getChannelMax());
         }
-        if (tuneOk.frameMax() < AmqpConstants.FRAME_MIN_SIZE
-                || tuneOk.frameMax() > properties.getFrameMax()) {
+        if (tuneOk.frameMax() != 0
+                && (tuneOk.frameMax() < AmqpConstants.FRAME_MIN_SIZE
+                || tuneOk.frameMax() > properties.getFrameMax())) {
             throw tuneInvalid("frame-max " + tuneOk.frameMax() + " is outside server proposal "
                     + AmqpConstants.FRAME_MIN_SIZE + ".." + properties.getFrameMax());
         }
-        negotiatedChannelMax = tuneOk.channelMax();
-        negotiatedFrameMax = (int) tuneOk.frameMax();
+        negotiatedChannelMax = tuneOk.channelMax() == 0
+                ? properties.getChannelMax() : tuneOk.channelMax();
+        negotiatedFrameMax = tuneOk.frameMax() == 0
+                ? properties.getFrameMax() : (int) tuneOk.frameMax();
         AmqpFrameEncoder encoder = context.pipeline().get(AmqpFrameEncoder.class);
         if (encoder != null) {
             encoder.setMaxFrameSize(negotiatedFrameMax);

@@ -106,6 +106,61 @@ class QueueLogTest {
     }
 
     @Test
+    void reopeningNewestSegmentWithSmallerWriteLimitKeepsPreviouslyValidBatchesAndAllowsAppend()
+            throws Exception {
+        Path directory = tempDir.resolve("smaller-write-limit-newest");
+        LogConfig original = new LogConfig(4096, 1, 1_000_000);
+        LogConfig smaller = new LogConfig(4096, 1, 64);
+        MessageContent writtenWithLargerLimit = message(1, header(200, null, 2),
+                List.of(pattern(200, 17)));
+        MessageContent writtenWithSmallerLimit = message(2, header(0, null, 2), List.of());
+
+        try (QueueLog log = new QueueLog(directory, original)) {
+            assertEquals(0, log.append(writtenWithLargerLimit));
+        }
+
+        try (QueueLog reopened = new QueueLog(directory, smaller)) {
+            assertEquals(1, reopened.nextSequence(),
+                    "the read limit is not a validity bound for already persisted batches");
+            assertEquals(0, reopened.recoveryReport().discardedTailBytes());
+            assertEquals(writtenWithLargerLimit, reopened.read(0).orElseThrow().content());
+            assertEquals(1, reopened.append(writtenWithSmallerLimit));
+        }
+
+        try (QueueLog finalRead = new QueueLog(directory, smaller)) {
+            assertEquals(2, finalRead.nextSequence());
+            assertEquals(writtenWithLargerLimit, finalRead.read(0).orElseThrow().content());
+            assertEquals(writtenWithSmallerLimit, finalRead.read(1).orElseThrow().content());
+        }
+    }
+
+    @Test
+    void reopeningSealedSegmentsWithSmallerWriteLimitDoesNotReportThemAsCorrupt() throws Exception {
+        Path directory = tempDir.resolve("smaller-write-limit-sealed");
+        LogConfig original = new LogConfig(300, 1, 1_000_000);
+        LogConfig smaller = new LogConfig(300, 1, 64);
+        List<MessageContent> written = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            written.add(message(i + 1, header(200, null, 2), List.of(pattern(200, i))));
+        }
+
+        try (QueueLog log = new QueueLog(directory, original)) {
+            for (int i = 0; i < written.size(); i++) {
+                assertEquals(i, log.append(written.get(i)));
+            }
+            assertTrue(log.segments().size() > 1, "the setup must create sealed segments");
+        }
+
+        try (QueueLog reopened = new QueueLog(directory, smaller)) {
+            assertEquals(written.size(), reopened.nextSequence());
+            assertEquals(0, reopened.recoveryReport().discardedTailBytes());
+            for (int i = 0; i < written.size(); i++) {
+                assertEquals(written.get(i), reopened.read(i).orElseThrow().content());
+            }
+        }
+    }
+
+    @Test
     void rollsCompleteBatchesIntoPerQueueSegmentsAndUsesSparseBatchStartIndexes() throws Exception {
         LogConfig config = new LogConfig(300, 100, 1024 * 1024);
         List<MessageContent> written = new ArrayList<>();

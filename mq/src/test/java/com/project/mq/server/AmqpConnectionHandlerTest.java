@@ -16,6 +16,7 @@ import com.project.mq.protocol.AmqpCommand.ConnectionTuneOk;
 import com.project.mq.protocol.AmqpCommandCodec;
 import com.project.mq.protocol.AmqpConstants;
 import com.project.mq.protocol.AmqpFrame;
+import com.project.mq.protocol.AmqpFrameEncoder;
 import com.project.mq.protocol.AmqpFrameType;
 import com.project.mq.protocol.AmqpMethod;
 import com.project.mq.protocol.AmqpProtocolException;
@@ -287,8 +288,6 @@ class AmqpConnectionHandlerTest {
         for (ConnectionTuneOk bad : List.of(
                 new ConnectionTuneOk(2048, 131_072L, 60),
                 new ConnectionTuneOk(2047, 131_073L, 60),
-                new ConnectionTuneOk(0, 131_072L, 60),
-                new ConnectionTuneOk(2047, 0L, 60),
                 new ConnectionTuneOk(2047, 8_191L, 60))) {
             EmbeddedChannel channel = completeHandshakeUntilOpenMayArrive(defaultProperties());
             try {
@@ -296,6 +295,36 @@ class AmqpConnectionHandlerTest {
                 assertCloseThenAcceptCloseOk(channel, 503, "COMMAND-INVALID",
                         AmqpMethod.CONNECTION_TUNE_OK.classId(),
                         AmqpMethod.CONNECTION_TUNE_OK.methodId());
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
+    @Test
+    void tuneOkZeroDefersToTheServerProposalInsteadOfBeingRejected() {
+        for (ConnectionTuneOk zero : List.of(
+                new ConnectionTuneOk(0, 131_072L, 60),
+                new ConnectionTuneOk(2047, 0L, 60),
+                new ConnectionTuneOk(0, 0L, 60))) {
+            AmqpServerProperties properties = defaultProperties();
+            EmbeddedChannel channel = completeHandshakeUntilOpenMayArrive(properties);
+            try {
+                AmqpFrameEncoder encoder = new AmqpFrameEncoder(AmqpConstants.FRAME_MIN_SIZE);
+                channel.pipeline().addFirst(encoder);
+                channel.writeInbound(AmqpCommandCodec.encode(zero));
+                assertEquals(properties.getFrameMax(), encoder.maxFrameSize(),
+                        "frame-max=0 must use the server proposal: " + zero);
+                channel.pipeline().remove(encoder);
+
+                channel.writeInbound(AmqpCommandCodec.encode(new ConnectionOpen("/", "", false)));
+                expect(channel, ConnectionOpenOk.class);
+                channel.writeInbound(AmqpCommandCodec.encode(
+                        new ChannelOpen(properties.getChannelMax(), "")));
+                assertEquals(properties.getChannelMax(),
+                        expect(channel, ChannelOpenOk.class).channel(),
+                        "channel-max=0 must use the server proposal: " + zero);
+                assertTrue(channel.isActive());
             } finally {
                 channel.finishAndReleaseAll();
             }

@@ -392,7 +392,7 @@ public final class QueueLog implements AutoCloseable {
             if (version != FORMAT_VERSION) {
                 throw new InvalidBatchException("unsupported batch version " + version);
             }
-            if (payloadLength <= 0 || payloadLength > config.maxBatchBytes()) {
+            if (payloadLength <= 0) {
                 throw new InvalidBatchException("invalid batch payload length " + payloadLength);
             }
             if (messageCount <= 0) {
