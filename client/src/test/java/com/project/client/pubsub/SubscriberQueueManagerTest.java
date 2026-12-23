@@ -82,6 +82,98 @@ class SubscriberQueueManagerTest {
     }
 
     @Test
+    void closeCleansUpQueueWhenDeclareReplyIsLostAfterBrokerCreatedIt() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        admin.failNextDeclareAfterCreate = true;
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> manager.register("alice"));
+
+        assertEquals("simulated lost declare reply", failure.getMessage());
+        assertTrue(manager.subscribers().isEmpty(),
+                "an unconfirmed declaration must not become a publish target");
+        assertEquals(1, admin.queues.size(), "the broker already created the queue");
+
+        manager.close();
+
+        assertTrue(admin.queues.isEmpty(), "close must clean up the pending declaration");
+        assertEquals(List.of("declare:" + admin.lastDeclaredQueueName,
+                "delete:" + admin.lastDeclaredQueueName), admin.operations);
+    }
+
+    @Test
+    void closeCleansUpRequestedQueueWhenBrokerReturnsAnotherName() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        admin.returnWrongDeclareName = true;
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> manager.register("alice"));
+
+        assertTrue(failure.getMessage().contains("broker returned"), failure.getMessage());
+        assertTrue(manager.subscribers().isEmpty());
+        assertEquals(List.of(admin.lastDeclaredQueueName),
+                new ArrayList<>(admin.queues.keySet()));
+
+        manager.close();
+
+        assertTrue(admin.queues.isEmpty(), "the requested queue must remain owned until deleted");
+    }
+
+    @Test
+    void pendingDeclarationCleanupCanBeRetriedAfterDeleteFailure() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        admin.failNextDeclareAfterCreate = true;
+        assertThrows(IllegalStateException.class, () -> manager.register("alice"));
+        admin.failNextDelete = true;
+
+        assertThrows(IllegalStateException.class, manager::close);
+        assertEquals(1, admin.queues.size(), "an unconfirmed deletion must keep the pending owner");
+
+        manager.close();
+
+        assertTrue(admin.queues.isEmpty());
+        assertTrue(manager.subscribers().isEmpty());
+    }
+
+    @Test
+    void closeDropsPendingDeclarationWhenBrokerNeverCreatedQueue() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        admin.failNextDeclareBeforeCreate = true;
+
+        assertThrows(IllegalStateException.class, () -> manager.register("alice"));
+        assertTrue(admin.queues.isEmpty());
+
+        manager.close();
+
+        int operationsAfterClose = admin.operations.size();
+        assertEquals(List.of("declare:" + admin.lastDeclaredQueueName,
+                "delete:" + admin.lastDeclaredQueueName), admin.operations);
+        manager.close();
+        assertEquals(operationsAfterClose, admin.operations.size(),
+                "an idempotent delete clears a pending record even if the queue never existed");
+    }
+
+    @Test
+    void retryRegisterAfterAmbiguousDeclarationReusesThePendingQueueName() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        admin.failNextDeclareAfterCreate = true;
+        assertThrows(IllegalStateException.class, () -> manager.register("alice"));
+
+        SubscriberQueue alice = manager.register("alice");
+
+        assertEquals(List.of(alice), manager.subscribers());
+        assertEquals(List.of(alice.queueName()), new ArrayList<>(admin.queues.keySet()),
+                "retrying the declaration must adopt the same private queue instead of leaking a second one");
+        manager.close();
+        assertTrue(admin.queues.isEmpty());
+    }
+
+    @Test
     void unregisterKeepsOwnershipWhenDeleteReturnsFalseAndAllowsRetry() {
         InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
         SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
@@ -100,6 +192,56 @@ class SubscriberQueueManagerTest {
         assertFalse(admin.queues.containsKey(alice.queueName()));
         assertEquals(List.of("declare:" + alice.queueName(), "delete:" + alice.queueName(),
                 "delete:" + alice.queueName()), admin.operations);
+    }
+
+    @Test
+    void unregisterConvergesWhenQueueWasAlreadyDeletedOutsideTheManager() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        SubscriberQueue alice = manager.register("alice");
+        admin.queues.remove(alice.queueName());
+
+        assertTrue(manager.unregister("alice"),
+                "an idempotent delete confirms that an absent queue is no longer owned");
+        assertTrue(manager.subscribers().isEmpty());
+        assertTrue(admin.queues.isEmpty());
+    }
+
+    @Test
+    void forgetDropsUncertainOwnershipOnlyOnExplicitRequest() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        SubscriberQueue alice = manager.register("alice");
+        admin.queues.remove(alice.queueName());
+        admin.failNextDelete = true;
+
+        assertThrows(IllegalStateException.class, () -> manager.unregister("alice"));
+        assertEquals(List.of(alice), manager.subscribers(),
+                "a false result alone must never discard ownership");
+
+        assertTrue(manager.forget("alice"));
+        assertTrue(manager.subscribers().isEmpty());
+        assertFalse(manager.forget("alice"));
+        int operationsAfterForget = admin.operations.size();
+        manager.close();
+        assertEquals(operationsAfterForget, admin.operations.size(),
+                "forget abandons local ownership without pretending a remote delete succeeded");
+    }
+
+    @Test
+    void forgetCanAbandonAnUnconfirmedDeclaration() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        admin.failNextDeclareAfterCreate = true;
+        assertThrows(IllegalStateException.class, () -> manager.register("alice"));
+
+        assertTrue(manager.forget("alice"));
+        assertFalse(manager.forget("alice"));
+        int operationsAfterForget = admin.operations.size();
+        manager.close();
+        assertEquals(operationsAfterForget, admin.operations.size());
+        assertEquals(1, admin.queues.size(),
+                "forget abandons cleanup instead of claiming the unconfirmed queue was deleted");
     }
 
     @Test
@@ -171,11 +313,27 @@ class SubscriberQueueManagerTest {
         private final Map<String, Queue> queues = new LinkedHashMap<>();
         private final List<String> operations = new ArrayList<>();
         private boolean failNextDelete;
+        private boolean failNextDeclareBeforeCreate;
+        private boolean failNextDeclareAfterCreate;
+        private boolean returnWrongDeclareName;
+        private String lastDeclaredQueueName;
 
         @Override
         public String declareQueue(Queue queue) {
             operations.add("declare:" + queue.getName());
+            lastDeclaredQueueName = queue.getName();
+            if (failNextDeclareBeforeCreate) {
+                failNextDeclareBeforeCreate = false;
+                throw new IllegalStateException("simulated declare transport failure");
+            }
             queues.put(queue.getName(), queue);
+            if (failNextDeclareAfterCreate) {
+                failNextDeclareAfterCreate = false;
+                throw new IllegalStateException("simulated lost declare reply");
+            }
+            if (returnWrongDeclareName) {
+                return "broker-returned-another-name";
+            }
             return queue.getName();
         }
 
@@ -186,7 +344,8 @@ class SubscriberQueueManagerTest {
                 failNextDelete = false;
                 return false;
             }
-            return queues.remove(queueName) != null;
+            queues.remove(queueName);
+            return true;
         }
 
         @Override

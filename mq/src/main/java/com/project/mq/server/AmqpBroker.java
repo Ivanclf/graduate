@@ -370,7 +370,16 @@ final class AmqpBroker {
 
     synchronized long delete(ChannelSession session, QueueDelete command) {
         requireTicket(session, command.ticket(), command.method());
-        QueueState queue = requireQueue(session, command.queue(), command.method());
+        QueueState queue = queues.get(command.queue());
+        if (queue == null) {
+            if (command.queue().isEmpty()) {
+                throw AmqpChannelException.notFound("no queue with an empty name exists",
+                        session.channel, command.method());
+            }
+            // RabbitMQ makes queue.delete idempotent: deleting an absent named queue succeeds.
+            return 0;
+        }
+        requireQueueAccess(session, queue, command.method());
         if (command.ifUnused() && !queue.consumers.isEmpty()) {
             throw AmqpChannelException.preconditionFailed(
                     "queue '" + queue.name + "' in vhost '/' is in use", session.channel, command.method());

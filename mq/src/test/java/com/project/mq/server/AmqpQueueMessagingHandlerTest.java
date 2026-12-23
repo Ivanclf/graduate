@@ -127,6 +127,21 @@ class AmqpQueueMessagingHandlerTest {
     }
 
     @Test
+    void deletingAbsentQueueIsIdempotentAndReturnsZero() {
+        EmbeddedChannel channel = openConnection();
+        try {
+            send(channel, new QueueDelete(1, 0, "never-existed", false, false, false));
+            assertEquals(new QueueDeleteOk(1, 0), expect(channel, QueueDeleteOk.class));
+
+            send(channel, new QueueDelete(1, 0, "never-existed", true, true, false));
+            assertEquals(new QueueDeleteOk(1, 0), expect(channel, QueueDeleteOk.class));
+            assertTrue(channel.isActive());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     void basicPublishAndGetRoundTripRawHeaderBodyAndEmptyReply() {
         EmbeddedChannel channel = openConnection();
         try {

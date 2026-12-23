@@ -259,6 +259,30 @@ class SpringAmqpFanoutAcceptanceTest {
         }
     }
 
+    @Test
+    void ownerConvergesWhenQueueWasAlreadyDeletedOutsideTheManager() {
+        CachingConnectionFactory factory = factory();
+        RabbitAdmin admin = new RabbitAdmin(factory);
+        SubscriberQueueManager subscribers = new SubscriberQueueManager(admin,
+                "delete-convergence-" + compactUuid());
+        try {
+            SubscriberQueue queue = subscribers.register("worker");
+            assertTrue(admin.deleteQueue(queue.queueName()), "external deletion must succeed");
+
+            assertTrue(subscribers.unregister("worker"),
+                    "retry after an absent queue must converge instead of reporting false forever");
+            assertTrue(subscribers.subscribers().isEmpty());
+            assertNull(admin.getQueueProperties(queue.queueName()));
+            System.out.println("T04 REVIEW delete_absent_converged=true");
+        } finally {
+            try {
+                subscribers.close();
+            } finally {
+                factory.destroy();
+            }
+        }
+    }
+
     private static CachingConnectionFactory factory() {
         int port = Integer.parseInt(System.getProperty("mq.acceptance.port"));
         CachingConnectionFactory factory = new CachingConnectionFactory("127.0.0.1", port);

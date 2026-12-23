@@ -35,6 +35,10 @@ import java.util.regex.Pattern;
  * restart or an administrator removes them. Their instance identifiers ensure that a later
  * manager will not attach to those stranded queues. Instances are thread-safe for
  * registration/management calls; a publish snapshots the target list.</p>
+ *
+ * <p>A declaration is recorded as pending before the remote call. If the response is lost
+ * or does not name the requested queue, the subscriber is not published to, but the
+ * manager retains the candidate so {@link #close()} can clean it up.</p>
  */
 public final class SubscriberQueueManager implements AutoCloseable {
 
@@ -45,6 +49,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
     private final String namespace;
     private final String instanceId;
     private final Map<String, SubscriberQueue> subscribers = new LinkedHashMap<>();
+    private final Map<String, SubscriberQueue> pendingDeclarations = new LinkedHashMap<>();
 
     /**
      * Create an empty topology. No queue is declared until {@link #register(String)}.
@@ -81,12 +86,14 @@ public final class SubscriberQueueManager implements AutoCloseable {
         }
         String queueName = QUEUE_PREFIX + namespace + "." + instanceId + "." + subscriberId;
         Queue queue = QueueBuilder.nonDurable(queueName).build();
+        SubscriberQueue subscriber = new SubscriberQueue(subscriberId, queueName);
+        pendingDeclarations.put(subscriberId, subscriber);
         String declared = admin.declareQueue(queue);
         if (!queueName.equals(declared)) {
             throw new IllegalStateException("broker returned '" + declared + "' while declaring '"
                     + queueName + "'");
         }
-        SubscriberQueue subscriber = new SubscriberQueue(subscriberId, queueName);
+        pendingDeclarations.remove(subscriberId);
         subscribers.put(subscriberId, subscriber);
         return subscriber;
     }
@@ -105,8 +112,8 @@ public final class SubscriberQueueManager implements AutoCloseable {
      *
      * @return true when the subscriber was registered and the broker accepted the deletion
      * @throws IllegalStateException if the subscriber is registered but {@link AmqpAdmin}
-     *         returns {@code false} for the deletion; the subscriber is retained so the
-     *         deletion can be retried
+     *         does not confirm the deletion; {@code false} also covers an unknown outcome,
+     *         so the subscriber is retained for a retry rather than treated as absent
      */
     public synchronized boolean unregister(String subscriberId) {
         SubscriberQueue subscriber = subscribers.get(subscriberId);
@@ -123,8 +130,23 @@ public final class SubscriberQueueManager implements AutoCloseable {
     }
 
     /**
-     * Delete all queues still owned by this manager. Cleanup attempts every remaining
-     * subscriber; failures are rethrown after the remaining deletions were attempted.
+     * Stop tracking one subscriber without issuing a broker operation. This is reserved for
+     * callers that have independently established that the queue is absent or have decided
+     * to abandon cleanup after a deletion whose outcome could not be confirmed. It may be
+     * used for an active or a pending registration.
+     *
+     * @return true if this manager was still tracking the subscriber
+     */
+    public synchronized boolean forget(String subscriberId) {
+        boolean active = subscribers.remove(subscriberId) != null;
+        boolean pending = pendingDeclarations.remove(subscriberId) != null;
+        return active || pending;
+    }
+
+    /**
+     * Delete all queues still owned by this manager, including declarations whose outcomes
+     * were never confirmed. Cleanup attempts every remaining subscriber; failures are
+     * rethrown after the remaining deletions were attempted.
      */
     @Override
     public synchronized void close() {
@@ -140,8 +162,32 @@ public final class SubscriberQueueManager implements AutoCloseable {
                 }
             }
         }
+        for (String subscriberId : new ArrayList<>(pendingDeclarations.keySet())) {
+            try {
+                deletePending(subscriberId);
+            } catch (RuntimeException error) {
+                if (failure == null) {
+                    failure = error;
+                } else {
+                    failure.addSuppressed(error);
+                }
+            }
+        }
         if (failure != null) {
             throw failure;
         }
+    }
+
+    private void deletePending(String subscriberId) {
+        SubscriberQueue pending = pendingDeclarations.get(subscriberId);
+        if (pending == null) {
+            return;
+        }
+        if (!admin.deleteQueue(pending.queueName())) {
+            throw new IllegalStateException("broker did not confirm deletion of unconfirmed subscriber '"
+                    + subscriberId + "' queue '" + pending.queueName()
+                    + "'; keeping pending ownership for retry");
+        }
+        pendingDeclarations.remove(subscriberId);
     }
 }
