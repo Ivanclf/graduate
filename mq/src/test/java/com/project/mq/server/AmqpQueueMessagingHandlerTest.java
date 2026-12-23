@@ -43,6 +43,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -430,12 +431,24 @@ class AmqpQueueMessagingHandlerTest {
                     1, 0, "exists", false, false, false, false, false, Map.of()));
             expect(channel, QueueDeclareOk.class);
             send(channel, new BasicPublish(1, 0, "", "exists", false, true));
-            expectChannelClose(channel, 540, "NOT-IMPLEMENTED", 1, AmqpMethod.BASIC_PUBLISH);
-            acceptChannelClose(channel, 1);
-            assertTrue(channel.isActive());
+            ConnectionClose immediate = expectConnectionClose(channel, 540, "NOT-IMPLEMENTED",
+                    AmqpMethod.BASIC_PUBLISH);
+            assertTrue(immediate.replyText().contains("immediate=true"), immediate.replyText());
+            acceptConnectionClose(channel);
         } finally {
             channel.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void nonZeroTicketIsAConnectionCommandInvalidError() {
+        withChannel(channel -> {
+            send(channel, new BasicPublish(1, 7, "", "q", false, false));
+            ConnectionClose invalid = expectConnectionClose(channel, 503, "COMMAND-INVALID",
+                    AmqpMethod.BASIC_PUBLISH);
+            assertTrue(invalid.replyText().contains("ticket"), invalid.replyText());
+            acceptConnectionClose(channel);
+        });
     }
 
     @Test
@@ -728,6 +741,107 @@ class AmqpQueueMessagingHandlerTest {
     }
 
     @Test
+    void globalQosReleaseWakesConsumersOnOtherQueuesOfTheSameChannel() {
+        withChannel(channel -> {
+            send(channel, new QueueDeclare(
+                    1, 0, "q1", false, false, false, false, false, Map.of()));
+            expect(channel, QueueDeclareOk.class);
+            send(channel, new QueueDeclare(
+                    1, 0, "q2", false, false, false, false, false, Map.of()));
+            expect(channel, QueueDeclareOk.class);
+            publish(channel, "q1", "one", basicHeader(3, new byte[]{0, 0}));
+            publish(channel, "q1", "another", basicHeader(7, new byte[]{0, 0}));
+            publish(channel, "q2", "two", basicHeader(3, new byte[]{0, 0}));
+            send(channel, new BasicQos(1, 0, 1, true));
+            expect(channel, BasicQosOk.class);
+
+            send(channel, new BasicConsume(1, 0, "q1", "c1", false, false, false, false, Map.of()));
+            assertEquals(new BasicConsumeOk(1, "c1"), expect(channel, BasicConsumeOk.class));
+            assertDelivery(channel, "c1", 1, false, "q1", bytes("one"));
+
+            send(channel, new BasicConsume(1, 0, "q2", "c2", false, false, false, false, Map.of()));
+            assertEquals(new BasicConsumeOk(1, "c2"), expect(channel, BasicConsumeOk.class));
+            assertNull(channel.readOutbound(), "the channel-wide one-message window is already occupied");
+
+            send(channel, new BasicAck(1, 1, false));
+            assertDelivery(channel, "c2", 2, false, "q2", bytes("two"));
+            send(channel, new BasicAck(1, 2, false));
+            assertDelivery(channel, "c1", 3, false, "q1", bytes("another"));
+            assertNull(channel.readOutbound());
+            send(channel, new BasicAck(1, 3, false));
+            assertTrue(channel.isActive());
+        });
+    }
+
+    @Test
+    void globalQosReleaseAfterNackAndRejectAlsoRotatesAcrossQueues() {
+        withChannel(channel -> {
+            send(channel, new QueueDeclare(
+                    1, 0, "nack-a", false, false, false, false, false, Map.of()));
+            expect(channel, QueueDeclareOk.class);
+            send(channel, new QueueDeclare(
+                    1, 0, "nack-b", false, false, false, false, false, Map.of()));
+            expect(channel, QueueDeclareOk.class);
+            publish(channel, "nack-a", "a", basicHeader(1, new byte[]{0, 0}));
+            publish(channel, "nack-b", "b", basicHeader(1, new byte[]{0, 0}));
+            send(channel, new BasicQos(1, 0, 1, true));
+            expect(channel, BasicQosOk.class);
+            send(channel, new BasicConsume(1, 0, "nack-a", "ca", false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            assertDelivery(channel, "ca", 1, false, "nack-a", bytes("a"));
+            send(channel, new BasicConsume(1, 0, "nack-b", "cb", false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            assertNull(channel.readOutbound());
+            send(channel, new BasicNack(1, 1, false, false));
+            assertDelivery(channel, "cb", 2, false, "nack-b", bytes("b"));
+            send(channel, new BasicAck(1, 2, false));
+        });
+        withChannel(channel -> {
+            send(channel, new QueueDeclare(
+                    1, 0, "reject-a", false, false, false, false, false, Map.of()));
+            expect(channel, QueueDeclareOk.class);
+            send(channel, new QueueDeclare(
+                    1, 0, "reject-b", false, false, false, false, false, Map.of()));
+            expect(channel, QueueDeclareOk.class);
+            publish(channel, "reject-a", "a", basicHeader(1, new byte[]{0, 0}));
+            publish(channel, "reject-b", "b", basicHeader(1, new byte[]{0, 0}));
+            send(channel, new BasicQos(1, 0, 1, true));
+            expect(channel, BasicQosOk.class);
+            send(channel, new BasicConsume(1, 0, "reject-a", "ca", false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            assertDelivery(channel, "ca", 1, false, "reject-a", bytes("a"));
+            send(channel, new BasicConsume(1, 0, "reject-b", "cb", false, false, false, false, Map.of()));
+            expect(channel, BasicConsumeOk.class);
+            assertNull(channel.readOutbound());
+            send(channel, new BasicReject(1, 1, false));
+            assertDelivery(channel, "cb", 2, false, "reject-b", bytes("b"));
+            send(channel, new BasicAck(1, 2, false));
+        });
+    }
+
+    @Test
+    void closingChannelAnswersASimultaneousPeerCloseWithCloseOk() {
+        EmbeddedChannel channel = openConnection();
+        try {
+            send(channel, new BasicAck(1, 999, false));
+            ChannelClose serverClose = expect(channel, ChannelClose.class);
+            assertEquals(406, serverClose.replyCode(), "set up a server-initiated closing state");
+
+            send(channel, new ChannelClose(1, 200, "OK", 0, 0));
+            assertEquals(new ChannelCloseOk(1), expect(channel, ChannelCloseOk.class),
+                    "after sending channel.close the peer's simultaneous close still requires close-ok");
+            assertTrue(channel.isActive());
+
+            send(channel, new ChannelCloseOk(1));
+            assertNull(channel.readOutbound());
+            reopenChannel(channel, 1);
+            assertTrue(channel.isActive());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     void tuneOkUpdatesTheOutboundEncoderAndClosingStillEnforcesNegotiatedFrameMax() {
         AmqpServerProperties properties = defaultProperties();
         AmqpFrameEncoder encoder = new AmqpFrameEncoder(properties.getFrameMax());
@@ -764,9 +878,8 @@ class AmqpQueueMessagingHandlerTest {
     }
 
     @Test
-    void exclusiveConsumersDuplicateTagsAndUnsupportedQosFieldsUseChannelErrors() {
-        EmbeddedChannel channel = openConnection();
-        try {
+    void exclusiveConsumerConflictIsChannelScopedButDuplicateTagsAndUnsupportedQosAreConnectionErrors() {
+        withChannel(channel -> {
             send(channel, new QueueDeclare(
                     1, 0, "consumer-rules", false, false, false, false, false, Map.of()));
             expect(channel, QueueDeclareOk.class);
@@ -789,23 +902,20 @@ class AmqpQueueMessagingHandlerTest {
             assertEquals(new BasicConsumeOk(1, "same"), expect(channel, BasicConsumeOk.class));
             send(channel, new BasicConsume(1, 0, "consumer-rules", "same",
                     false, true, false, false, Map.of()));
-            expectChannelClose(channel, 530, "NOT-ALLOWED", 1, AmqpMethod.BASIC_CONSUME);
-            acceptChannelClose(channel, 1);
-            reopenChannel(channel, 1);
-
+            expectConnectionClose(channel, 530, "NOT-ALLOWED", AmqpMethod.BASIC_CONSUME);
+            acceptConnectionClose(channel);
+        });
+        withChannel(channel -> {
             send(channel, new BasicQos(1, 100, 0, false));
-            ChannelClose unimplemented = expectChannelClose(channel, 540, "NOT-IMPLEMENTED",
-                    1, AmqpMethod.BASIC_QOS);
+            ConnectionClose unimplemented = expectConnectionClose(channel, 540, "NOT-IMPLEMENTED",
+                    AmqpMethod.BASIC_QOS);
             assertTrue(unimplemented.replyText().contains("prefetch-size"), unimplemented.replyText());
-            acceptChannelClose(channel, 1);
-            assertTrue(channel.isActive(), "all three failures are channel-scoped");
-        } finally {
-            channel.finishAndReleaseAll();
-        }
+            acceptConnectionClose(channel);
+        });
     }
 
     @Test
-    void connectionPendingContentBudgetBoundsHeaderOnlyReservationsAcrossChannels() {
+    void connectionPendingContentBudgetRejectsOversubscriptionAndReleasesCompletedContent() {
         AmqpServerProperties properties = defaultProperties();
         properties.setMaxMessageSize(64);
         AmqpBroker broker = new AmqpBroker(properties);
@@ -822,20 +932,119 @@ class AmqpQueueMessagingHandlerTest {
             reopenChannel(channel, 3);
             send(channel, new BasicPublish(3, 0, "", "not-finished", false, false));
             send(channel, new AmqpFrame(AmqpFrameType.HEADER, 3, header));
-            ChannelClose budget = expect(channel, ChannelClose.class);
-            assertEquals(3, budget.channel());
-            assertEquals(506, budget.replyCode());
-            assertTrue(budget.replyText().startsWith("RESOURCE-ERROR - "), budget.replyText());
-            acceptChannelClose(channel, 3);
-            reopenChannel(channel, 3);
+            ConnectionClose budget = expectConnectionClose(channel, 506, "RESOURCE-ERROR",
+                    AmqpMethod.BASIC_PUBLISH);
+            assertTrue(budget.replyText().contains("in-flight"), budget.replyText());
+            acceptConnectionClose(channel);
+        } finally {
+            channel.finishAndReleaseAll();
+        }
 
-            // Finishing channel 1 frees its reservation though the complete message stays queued.
-            send(channel, new AmqpFrame(AmqpFrameType.BODY, 1, new byte[64]));
+        EmbeddedChannel completing = openConnection(properties, broker, properties.getFrameMax());
+        try {
+            byte[] header = basicHeader(64, new byte[]{0, 0});
+            send(completing, new BasicPublish(1, 0, "", "not-finished", false, false));
+            send(completing, new AmqpFrame(AmqpFrameType.HEADER, 1, header));
+            reopenChannel(completing, 2);
+            send(completing, new BasicPublish(2, 0, "", "not-finished", false, false));
+            send(completing, new AmqpFrame(AmqpFrameType.HEADER, 2, header));
+            assertNull(completing.readOutbound(), "two 64-byte in-flight bodies fit the connection budget");
+
+            send(completing, new AmqpFrame(AmqpFrameType.BODY, 1, new byte[64]));
+            assertNull(completing.readOutbound(), "completing a message frees its reservation");
+            reopenChannel(completing, 3);
+            send(completing, new BasicPublish(3, 0, "", "not-finished", false, false));
+            send(completing, new AmqpFrame(AmqpFrameType.HEADER, 3, header));
+            assertNull(completing.readOutbound(), "released capacity can be reused");
+            assertTrue(completing.isActive());
+        } finally {
+            completing.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void closingConnectionReleasesAllInFlightBudgetEntries() throws Exception {
+        AmqpServerProperties properties = defaultProperties();
+        properties.setMaxMessageSize(64);
+        AmqpBroker broker = new AmqpBroker(properties);
+        EmbeddedChannel channel = openConnection(properties, broker, properties.getFrameMax());
+        try {
+            byte[] header = basicHeader(64, new byte[]{0, 0});
+            send(channel, new BasicPublish(1, 0, "", "not-finished", false, false));
+            send(channel, new AmqpFrame(AmqpFrameType.HEADER, 1, header));
+            reopenChannel(channel, 2);
+            send(channel, new BasicPublish(2, 0, "", "not-finished", false, false));
+            send(channel, new AmqpFrame(AmqpFrameType.HEADER, 2, header));
+            Map<?, ?> budget = (Map<?, ?>) readField(broker, "pendingByConnection");
+            assertEquals(1, budget.size(), "one aggregate entry per connection");
+
+            send(channel, new ConnectionClose(200, "OK", 0, 0));
+            assertEquals(new ConnectionCloseOk(), expect(channel, ConnectionCloseOk.class));
+            channel.runPendingTasks();
+            assertFalse(channel.isActive());
+            assertTrue(budget.isEmpty(), "connection cleanup must release every in-flight reservation");
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void retainedHeaderPayloadBytesAreChargedToConnectionBudget() {
+        AmqpServerProperties properties = defaultProperties();
+        AmqpBroker broker = new AmqpBroker(properties);
+        EmbeddedChannel channel = openConnection(properties, broker, properties.getFrameMax());
+        try {
+            byte[] maximalHeader = headerWithLargeTable(131_046);
+            assertEquals(131_064, maximalHeader.length, "maximal header payload fits frame-max-8");
+
+            send(channel, new BasicPublish(1, 0, "", "not-finished", false, false));
+            send(channel, new AmqpFrame(AmqpFrameType.HEADER, 1, maximalHeader));
             assertNull(channel.readOutbound());
+            reopenChannel(channel, 2);
+            send(channel, new BasicPublish(2, 0, "", "not-finished", false, false));
+            send(channel, new AmqpFrame(AmqpFrameType.HEADER, 2, maximalHeader));
+            assertNull(channel.readOutbound(), "two maximal headers fit the header budget");
+
+            reopenChannel(channel, 3);
             send(channel, new BasicPublish(3, 0, "", "not-finished", false, false));
-            send(channel, new AmqpFrame(AmqpFrameType.HEADER, 3, header));
-            assertNull(channel.readOutbound(), "a completed message must release its in-flight budget");
-            assertTrue(channel.isActive());
+            send(channel, new AmqpFrame(AmqpFrameType.HEADER, 3, maximalHeader));
+            ConnectionClose budget = expectConnectionClose(channel, 506, "RESOURCE-ERROR",
+                    AmqpMethod.BASIC_PUBLISH);
+            assertTrue(budget.replyText().contains("header"), budget.replyText());
+            acceptConnectionClose(channel);
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void oneByteBodyFramesAreCoalescedIntoBoundedBlocks() throws Exception {
+        AmqpServerProperties properties = defaultProperties();
+        AmqpBroker broker = new AmqpBroker(properties);
+        EmbeddedChannel channel = openConnection(properties, broker, properties.getFrameMax());
+        try {
+            int bodySize = 16_384;
+            send(channel, new QueueDeclare(
+                    1, 0, "chunked", false, false, false, false, false, Map.of()));
+            expect(channel, QueueDeclareOk.class);
+            send(channel, new BasicPublish(1, 0, "", "chunked", false, false));
+            send(channel, new AmqpFrame(AmqpFrameType.HEADER, 1,
+                    basicHeader(bodySize, new byte[]{0, 0})));
+
+            byte[] expected = new byte[bodySize];
+            for (int i = 0; i < expected.length - 1; i++) {
+                expected[i] = (byte) (i % 251);
+                send(channel, new AmqpFrame(AmqpFrameType.BODY, 1, new byte[]{expected[i]}));
+            }
+            int retainedBlocks = retainedBodyContainerSize(broker, 1);
+            assertTrue(retainedBlocks <= 2,
+                    "one-byte BODY frames must be coalesced; retained blocks=" + retainedBlocks);
+
+            expected[bodySize - 1] = (byte) ((bodySize - 1) % 251);
+            send(channel, new AmqpFrame(AmqpFrameType.BODY, 1, new byte[]{expected[bodySize - 1]}));
+            send(channel, new BasicGet(1, 0, "chunked", true));
+            assertEquals(1, expect(channel, BasicGetOk.class).deliveryTag());
+            assertContent(channel, basicHeader(bodySize, new byte[]{0, 0}), expected);
         } finally {
             channel.finishAndReleaseAll();
         }
@@ -898,9 +1107,8 @@ class AmqpQueueMessagingHandlerTest {
             assertNull(small.readOutbound(),
                     "a consumer that negotiated 8192 cannot receive a header whose wire size is larger");
             send(small, new BasicGet(1, 0, "wide-header", true));
-            expectChannelClose(small, 501, "FRAME-ERROR", 1, AmqpMethod.BASIC_GET);
-            acceptChannelClose(small, 1);
-            assertTrue(small.isActive());
+            expectConnectionClose(small, 501, "FRAME-ERROR", AmqpMethod.BASIC_GET);
+            acceptConnectionClose(small);
 
             send(capable, new BasicConsume(1, 0, "wide-header", "large-window",
                     false, false, false, false, Map.of()));
@@ -1041,6 +1249,43 @@ class AmqpQueueMessagingHandlerTest {
         assertEquals(offendingMethod.classId(), close.classId());
         assertEquals(offendingMethod.methodId(), close.methodId());
         return close;
+    }
+
+    private static ConnectionClose expectConnectionClose(EmbeddedChannel channel, int code, String name,
+                                                         AmqpMethod offendingMethod) {
+        ConnectionClose close = expect(channel, ConnectionClose.class);
+        assertEquals(code, close.replyCode());
+        assertTrue(close.replyText().startsWith(name + " - "), close.replyText());
+        assertEquals(offendingMethod.classId(), close.classId());
+        assertEquals(offendingMethod.methodId(), close.methodId());
+        return close;
+    }
+
+    private static void acceptConnectionClose(EmbeddedChannel channel) {
+        send(channel, new ConnectionCloseOk());
+        channel.runPendingTasks();
+        assertFalse(channel.isActive(), "hard error must close the whole connection");
+    }
+
+    private static int retainedBodyContainerSize(AmqpBroker broker, int channel) throws Exception {
+        Object session = null;
+        for (Object candidate : (Iterable<?>) readField(broker, "channels")) {
+            if (((Number) readField(candidate, "channel")).intValue() == channel) {
+                session = candidate;
+                break;
+            }
+        }
+        assertNotNull(session, "opened session must be present");
+        Object pending = readField(session, "pending");
+        Field container = pending.getClass().getDeclaredField("bodyBlocks");
+        container.setAccessible(true);
+        return ((List<?>) container.get(pending)).size();
+    }
+
+    private static Object readField(Object target, String name) throws ReflectiveOperationException {
+        Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
     }
 
     private static void acceptChannelClose(EmbeddedChannel channel, int number) {

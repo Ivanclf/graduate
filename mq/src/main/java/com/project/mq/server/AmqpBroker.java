@@ -30,6 +30,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -55,18 +56,23 @@ final class AmqpBroker {
 
     static final String NO_ROUTE_TEXT = "NO-ROUTE - no queue matches the routing key";
     private static final byte[] EMPTY_BODY = new byte[0];
+    private static final int BODY_BLOCK_SIZE = 8 * 1024;
+    private static final long BODY_BLOCK_OVERHEAD_BYTES = 64;
 
     private final long maxMessageBytes;
-    private final long maxPendingBytesPerConnection;
+    private final long maxPendingBodyBytesPerConnection;
+    private final long maxPendingHeaderBytesPerConnection;
     private final Map<String, QueueState> queues = new LinkedHashMap<>();
     private final Set<ChannelSession> channels = new LinkedHashSet<>();
+    private final Map<Long, PendingBudget> pendingByConnection = new HashMap<>();
 
     AmqpBroker(AmqpServerProperties properties) {
         this.maxMessageBytes = properties.getMaxMessageSize();
-        // One connection may assemble up to two maximum-size messages concurrently.
-        // Completed messages leave this budget and belong to the (T09-bounded) queue path.
-        this.maxPendingBytesPerConnection = maxMessageBytes > Long.MAX_VALUE / 2
-                ? Long.MAX_VALUE : maxMessageBytes * 2;
+        // Reserve boundaries, not just user bytes: block object overhead belongs to the
+        // body reservation, and retained raw HEADER payloads have their own allowance.
+        this.maxPendingBodyBytesPerConnection = 2 * reservedBodyBytes(maxMessageBytes);
+        this.maxPendingHeaderBytesPerConnection =
+                2 * ((long) properties.getFrameMax() - AmqpConstants.FRAME_OVERHEAD);
     }
 
     /** Outbound operations for one logical channel. */
@@ -125,10 +131,6 @@ final class AmqpBroker {
 
         boolean hasContentHeader() {
             return pending != null && pending.header != null;
-        }
-
-        long pendingBodySize() {
-            return pending == null || pending.header == null ? 0 : pending.header.bodySize();
         }
     }
 
@@ -193,12 +195,58 @@ final class AmqpBroker {
     private static final class PendingPublish {
         private final BasicPublish command;
         private AmqpContentHeader header;
-        private final List<byte[]> bodyChunks = new ArrayList<>();
+        private final List<byte[]> bodyBlocks = new ArrayList<>();
+        private int lastBlockUsed;
+        private long allocatedBodyCapacity;
         private long receivedBytes;
+        private long reservedBodyBytes;
+        private long reservedHeaderBytes;
 
         private PendingPublish(BasicPublish command) {
             this.command = command;
         }
+
+        /** Copies arriving bytes into bounded blocks so one-byte frames retain no one-byte arrays. */
+        private void appendBody(byte[] payload) {
+            int source = 0;
+            while (source < payload.length) {
+                byte[] block = bodyBlocks.isEmpty() ? null : bodyBlocks.get(bodyBlocks.size() - 1);
+                if (block == null || lastBlockUsed == block.length) {
+                    int capacity = (int) Math.min(BODY_BLOCK_SIZE,
+                            header.bodySize() - allocatedBodyCapacity);
+                    block = new byte[capacity];
+                    bodyBlocks.add(block);
+                    allocatedBodyCapacity += capacity;
+                    lastBlockUsed = 0;
+                }
+                int count = Math.min(payload.length - source, block.length - lastBlockUsed);
+                System.arraycopy(payload, source, block, lastBlockUsed, count);
+                lastBlockUsed += count;
+                source += count;
+            }
+            receivedBytes += payload.length;
+        }
+
+        private byte[] completedBody() {
+            if (receivedBytes == 0) {
+                return EMPTY_BODY;
+            }
+            if (bodyBlocks.size() == 1 && bodyBlocks.get(0).length == (int) receivedBytes) {
+                return bodyBlocks.get(0);
+            }
+            byte[] body = new byte[(int) receivedBytes];
+            int offset = 0;
+            for (byte[] block : bodyBlocks) {
+                System.arraycopy(block, 0, body, offset, block.length);
+                offset += block.length;
+            }
+            return body;
+        }
+    }
+
+    private static final class PendingBudget {
+        private long bodyBytes;
+        private long headerBytes;
     }
 
     private static final class Message {
@@ -239,6 +287,7 @@ final class AmqpBroker {
         }
         session.closing = true;
         session.released = true;
+        releasePendingReservation(session, session.pending);
         session.pending = null;
         Set<QueueState> affected = new LinkedHashSet<>();
 
@@ -339,9 +388,9 @@ final class AmqpBroker {
 
     synchronized void qos(ChannelSession session, BasicQos command) {
         if (command.prefetchSize() != 0) {
-            throw AmqpChannelException.notImplemented(
+            throw AmqpProtocolException.notImplemented(
                     "basic.qos prefetch-size is not supported; use prefetch-count",
-                    session.channel, command.method());
+                    command.method().classId(), command.method().methodId());
         }
         if (command.global()) {
             session.globalPrefetch = command.prefetchCount();
@@ -364,9 +413,9 @@ final class AmqpBroker {
         String tag = command.consumerTag().isEmpty()
                 ? generatedName("amq.ctag-", session.consumers.keySet()) : command.consumerTag();
         if (session.consumers.containsKey(tag)) {
-            throw AmqpChannelException.notAllowed(
+            throw AmqpProtocolException.notAllowed(
                     "attempt to reuse consumer tag '" + tag + "' on this channel",
-                    session.channel, command.method());
+                    command.method().classId(), command.method().methodId());
         }
         boolean hasExclusiveConsumer = false;
         for (Consumer existing : queue.consumers) {
@@ -420,8 +469,9 @@ final class AmqpBroker {
                     command.method());
         }
         if (command.immediate()) {
-            throw AmqpChannelException.notImplemented(
-                    "basic.publish immediate=true is not supported", session.channel, command.method());
+            throw AmqpProtocolException.notImplemented(
+                    "basic.publish immediate=true is not supported",
+                    command.method().classId(), command.method().methodId());
         }
         session.pending = new PendingPublish(command);
     }
@@ -435,20 +485,29 @@ final class AmqpBroker {
             throw FrameProtocolException.frameError("Content body size " + header.bodySize()
                     + " exceeds mq.amqp.max-message-size " + maxMessageBytes);
         }
-        long connectionPending = 0;
-        for (ChannelSession other : channels) {
-            if (other.connectionId == session.connectionId) {
-                connectionPending += other.pendingBodySize();
-            }
+        long requestedBody = reservedBodyBytes(header.bodySize());
+        long requestedHeader = header.rawPayloadSize();
+        PendingBudget used = pendingByConnection.get(session.connectionId);
+        long usedBody = used == null ? 0 : used.bodyBytes;
+        long usedHeader = used == null ? 0 : used.headerBytes;
+        if (usedBody > maxPendingBodyBytesPerConnection - requestedBody
+                || usedHeader > maxPendingHeaderBytesPerConnection - requestedHeader) {
+            throw AmqpProtocolException.resourceError(
+                    "connection in-flight content budget exceeded: body reservation " + usedBody
+                            + "+" + requestedBody + " (limit " + maxPendingBodyBytesPerConnection
+                            + ") or header bytes " + usedHeader + "+" + requestedHeader
+                            + " (limit " + maxPendingHeaderBytesPerConnection + ")",
+                    pending.command.method().classId(), pending.command.method().methodId());
         }
-        if (connectionPending > maxPendingBytesPerConnection - header.bodySize()) {
-            throw AmqpChannelException.resourceError(
-                    "connection in-flight content would reach " + connectionPending + "+"
-                            + header.bodySize() + " bytes; per-connection limit is "
-                            + maxPendingBytesPerConnection,
-                    session.channel, pending.command.method());
+        if (used == null) {
+            used = new PendingBudget();
+            pendingByConnection.put(session.connectionId, used);
         }
+        used.bodyBytes += requestedBody;
+        used.headerBytes += requestedHeader;
         pending.header = header;
+        pending.reservedBodyBytes = requestedBody;
+        pending.reservedHeaderBytes = requestedHeader;
         if (header.bodySize() == 0) {
             finishPublish(session);
         }
@@ -465,10 +524,7 @@ final class AmqpBroker {
                     + " exceeds the remaining content size " + remaining);
         }
         if (payload.length > 0) {
-            // Grow with bytes that actually arrived. A tiny HEADER declaring 16 MiB must not
-            // reserve a 16 MiB array before any BODY is sent.
-            pending.bodyChunks.add(payload);
-            pending.receivedBytes += payload.length;
+            pending.appendBody(payload);
         }
         if (pending.receivedBytes == pending.header.bodySize()) {
             finishPublish(session);
@@ -477,21 +533,10 @@ final class AmqpBroker {
 
     private void finishPublish(ChannelSession session) {
         PendingPublish pending = session.pending;
+        byte[] body = pending.completedBody();
         session.pending = null;
+        releasePendingReservation(session, pending);
         BasicPublish command = pending.command;
-        byte[] body;
-        if (pending.receivedBytes == 0) {
-            body = EMPTY_BODY;
-        } else if (pending.bodyChunks.size() == 1) {
-            body = pending.bodyChunks.get(0);
-        } else {
-            body = new byte[(int) pending.receivedBytes];
-            int offset = 0;
-            for (byte[] chunk : pending.bodyChunks) {
-                System.arraycopy(chunk, 0, body, offset, chunk.length);
-                offset += chunk.length;
-            }
-        }
         Message message = new Message(command.exchange(), command.routingKey(),
                 pending.header.rawPayload(), body, false);
         QueueState queue = queues.get(command.routingKey());
@@ -507,6 +552,30 @@ final class AmqpBroker {
         pump(queue);
     }
 
+    private static long reservedBodyBytes(long bodySize) {
+        long blocks = (bodySize + BODY_BLOCK_SIZE - 1) / BODY_BLOCK_SIZE;
+        return bodySize + blocks * BODY_BLOCK_OVERHEAD_BYTES;
+    }
+
+    private void releasePendingReservation(ChannelSession session, PendingPublish pending) {
+        if (pending == null || (pending.reservedBodyBytes == 0 && pending.reservedHeaderBytes == 0)) {
+            return;
+        }
+        PendingBudget used = pendingByConnection.get(session.connectionId);
+        if (used == null || used.bodyBytes < pending.reservedBodyBytes
+                || used.headerBytes < pending.reservedHeaderBytes) {
+            throw new IllegalStateException("in-flight reservation accounting underflow for connection "
+                    + session.connectionId);
+        }
+        used.bodyBytes -= pending.reservedBodyBytes;
+        used.headerBytes -= pending.reservedHeaderBytes;
+        pending.reservedBodyBytes = 0;
+        pending.reservedHeaderBytes = 0;
+        if (used.bodyBytes == 0 && used.headerBytes == 0) {
+            pendingByConnection.remove(session.connectionId, used);
+        }
+    }
+
     synchronized void basicGet(ChannelSession session, BasicGet command) {
         requireTicket(session, command.ticket(), command.method());
         QueueState queue = requireQueue(session, command.queue(), command.method());
@@ -517,9 +586,9 @@ final class AmqpBroker {
         Message message = queue.ready.removeFirst();
         if (!headerFits(session, message)) {
             queue.ready.addFirst(message);
-            throw AmqpChannelException.frameError(
+            throw AmqpProtocolException.frameError(
                     "message content header exceeds negotiated frame-max " + session.sink.maxFrameSize(),
-                    session.channel, command.method());
+                    command.method().classId(), command.method().methodId());
         }
         long tag = allocateDeliveryTag(session);
         if (!command.noAck()) {
@@ -535,7 +604,7 @@ final class AmqpBroker {
                 command.method());
         Set<QueueState> affected = new LinkedHashSet<>();
         removeUnacked(session, selected, affected);
-        pumpAffected(affected);
+        pumpAfterSettlement(session, selected, affected);
     }
 
     synchronized void nack(ChannelSession session, BasicNack command) {
@@ -546,7 +615,7 @@ final class AmqpBroker {
         if (command.requeue()) {
             requeue(selected, affected);
         }
-        pumpAffected(affected);
+        pumpAfterSettlement(session, selected, affected);
     }
 
     synchronized void reject(ChannelSession session, BasicReject command) {
@@ -556,7 +625,49 @@ final class AmqpBroker {
         if (command.requeue()) {
             requeue(selected, affected);
         }
-        pumpAffected(affected);
+        pumpAfterSettlement(session, selected, affected);
+    }
+
+    /**
+     * A settled delivery frees a slot in the channel-wide window, which may unblock any
+     * consumer on this channel regardless of which queue supplied the message. Start after
+     * the settled delivery's queue and rotate on each delivery so a busy queue cannot take
+     * every freed slot before another backlogged queue gets a turn.
+     */
+    private void pumpAfterSettlement(ChannelSession session, List<Unacked> settled,
+                                     Set<QueueState> affected) {
+        if (settled.isEmpty()) {
+            return;
+        }
+        if (session.globalPrefetch == 0) {
+            pumpAffected(affected);
+            return;
+        }
+        Set<QueueState> candidates = new LinkedHashSet<>();
+        for (Consumer consumer : session.consumers.values()) {
+            candidates.add(consumer.queue);
+        }
+        candidates.addAll(affected);
+        List<QueueState> queues = new ArrayList<>(candidates);
+        if (queues.isEmpty()) {
+            return;
+        }
+        int anchor = queues.indexOf(settled.get(settled.size() - 1).queue);
+        int start = anchor < 0 ? 0 : (anchor + 1) % queues.size();
+        while (session.globalOutstanding < session.globalPrefetch) {
+            boolean delivered = false;
+            for (int offset = 0; offset < queues.size(); offset++) {
+                int index = (start + offset) % queues.size();
+                if (deliverOne(queues.get(index))) {
+                    start = (index + 1) % queues.size();
+                    delivered = true;
+                    break;
+                }
+            }
+            if (!delivered) {
+                return;
+            }
+        }
     }
 
     private void pumpAffected(Collection<QueueState> affected) {
@@ -566,25 +677,33 @@ final class AmqpBroker {
     }
 
     private void pump(QueueState queue) {
-        while (!queue.deleted && queues.get(queue.name) == queue && !queue.ready.isEmpty()
-                && !queue.consumers.isEmpty()) {
-            int size = queue.consumers.size();
-            Consumer chosen = null;
-            for (int offset = 0; offset < size; offset++) {
-                int index = (queue.nextConsumer + offset) % size;
-                Consumer candidate = queue.consumers.get(index);
-                if (canAccept(candidate, queue.ready.peekFirst())) {
-                    chosen = candidate;
-                    queue.nextConsumer = (index + 1) % size;
-                    break;
-                }
-            }
-            if (chosen == null) {
-                return;
-            }
-            Message message = queue.ready.removeFirst();
-            deliver(chosen, message);
+        while (deliverOne(queue)) {
+            // Drain this queue until its consumers or the channel window cannot take more.
         }
+    }
+
+    private boolean deliverOne(QueueState queue) {
+        if (queue.deleted || queues.get(queue.name) != queue || queue.ready.isEmpty()
+                || queue.consumers.isEmpty()) {
+            return false;
+        }
+        int size = queue.consumers.size();
+        Consumer chosen = null;
+        for (int offset = 0; offset < size; offset++) {
+            int index = (queue.nextConsumer + offset) % size;
+            Consumer candidate = queue.consumers.get(index);
+            if (canAccept(candidate, queue.ready.peekFirst())) {
+                chosen = candidate;
+                queue.nextConsumer = (index + 1) % size;
+                break;
+            }
+        }
+        if (chosen == null) {
+            return false;
+        }
+        Message message = queue.ready.removeFirst();
+        deliver(chosen, message);
+        return true;
     }
 
     private boolean canAccept(Consumer consumer, Message message) {
@@ -743,8 +862,9 @@ final class AmqpBroker {
 
     private static void requireTicket(ChannelSession session, int ticket, AmqpMethod method) {
         if (ticket != 0) {
-            throw AmqpChannelException.commandInvalid(
-                    "ticket is deprecated and must be zero, got " + ticket, session.channel, method);
+            throw AmqpProtocolException.commandInvalid(
+                    "ticket is deprecated and must be zero, got " + ticket,
+                    method.classId(), method.methodId());
         }
     }
 

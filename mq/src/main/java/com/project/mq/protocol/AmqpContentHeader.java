@@ -71,6 +71,11 @@ public final class AmqpContentHeader {
         return rawPayload.clone();
     }
 
+    /** Length of the retained raw header without allocating another defensive copy. */
+    public int rawPayloadSize() {
+        return rawPayload.length;
+    }
+
     /**
      * Validates the lengths of the known basic-property fields without decoding the field
      * tables' internal value types. Property bytes stay opaque to the broker, but a

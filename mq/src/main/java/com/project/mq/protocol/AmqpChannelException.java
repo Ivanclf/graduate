@@ -53,31 +53,6 @@ public final class AmqpChannelException extends RuntimeException {
                 "ACCESS-REFUSED", detail, method.classId(), method.methodId());
     }
 
-    public static AmqpChannelException notAllowed(String detail, int channel, AmqpMethod method) {
-        return new AmqpChannelException(channel, AmqpConstants.REPLY_NOT_ALLOWED,
-                "NOT-ALLOWED", detail, method.classId(), method.methodId());
-    }
-
-    public static AmqpChannelException notImplemented(String detail, int channel, AmqpMethod method) {
-        return new AmqpChannelException(channel, AmqpConstants.REPLY_NOT_IMPLEMENTED,
-                "NOT-IMPLEMENTED", detail, method.classId(), method.methodId());
-    }
-
-    public static AmqpChannelException frameError(String detail, int channel, AmqpMethod method) {
-        return new AmqpChannelException(channel, AmqpConstants.REPLY_FRAME_ERROR,
-                "FRAME-ERROR", detail, method.classId(), method.methodId());
-    }
-
-    public static AmqpChannelException resourceError(String detail, int channel, AmqpMethod method) {
-        return new AmqpChannelException(channel, AmqpConstants.REPLY_RESOURCE_ERROR,
-                "RESOURCE-ERROR", detail, method.classId(), method.methodId());
-    }
-
-    public static AmqpChannelException commandInvalid(String detail, int channel, AmqpMethod method) {
-        return new AmqpChannelException(channel, AmqpConstants.REPLY_COMMAND_INVALID,
-                "COMMAND-INVALID", detail, method.classId(), method.methodId());
-    }
-
     public int channel() {
         return channel;
     }

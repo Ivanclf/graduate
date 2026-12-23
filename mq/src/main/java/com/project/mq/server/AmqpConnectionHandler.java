@@ -190,6 +190,13 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         if (session != null && session.isClosing()) {
             if (command instanceof AmqpCommand.ChannelCloseOk closeOk) {
                 finishChannelClose(session, closeOk);
+            } else if (command instanceof AmqpCommand.ChannelClose close) {
+                // Both sides may send channel.close concurrently. Each must answer the
+                // peer's close with close-ok; the channel stays closing until our own
+                // close is acknowledged.
+                LOG.debug("connection={} channel={} RECV simultaneous channel.close",
+                        connectionId, close.channel());
+                send(context, new AmqpCommand.ChannelCloseOk(close.channel()));
             } else {
                 LOG.debug("connection={} DROP {} on closing channel={}", connectionId,
                         command.method().amqpName(), command.channel());

@@ -55,6 +55,16 @@ public final class AmqpProtocolException extends RuntimeException {
                 "COMMAND-INVALID", detail, classId, methodId);
     }
 
+    public static AmqpProtocolException frameError(String detail, int classId, int methodId) {
+        return new AmqpProtocolException(AmqpConstants.REPLY_FRAME_ERROR,
+                AmqpConstants.REPLY_FRAME_ERROR_NAME, detail, classId, methodId);
+    }
+
+    public static AmqpProtocolException resourceError(String detail, int classId, int methodId) {
+        return new AmqpProtocolException(AmqpConstants.REPLY_RESOURCE_ERROR,
+                "RESOURCE-ERROR", detail, classId, methodId);
+    }
+
     /** A connection-level CHANNEL-ERROR reply (for example, a channel number over the limit). */
     public static AmqpProtocolException channelError(String detail, int classId, int methodId) {
         return new AmqpProtocolException(AmqpConstants.REPLY_CHANNEL_ERROR,
