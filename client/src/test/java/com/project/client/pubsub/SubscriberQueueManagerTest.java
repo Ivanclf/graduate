@@ -15,6 +15,7 @@ import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -28,10 +29,17 @@ class SubscriberQueueManagerTest {
         SubscriberQueue alice = manager.register("alice");
         SubscriberQueue bob = manager.register("bob");
 
-        assertEquals(new SubscriberQueue("alice", "mq.t04.orders.alice"), alice);
-        assertEquals(new SubscriberQueue("bob", "mq.t04.orders.bob"), bob);
+        assertEquals("alice", alice.subscriberId());
+        assertEquals("bob", bob.subscriberId());
+        assertTrue(alice.queueName().matches("mq\\.t04\\.orders\\.[0-9a-f]{32}\\.alice"),
+                alice.queueName());
+        assertTrue(bob.queueName().matches("mq\\.t04\\.orders\\.[0-9a-f]{32}\\.bob"),
+                bob.queueName());
+        String aliceInstance = alice.queueName().split("\\.")[3];
+        String bobInstance = bob.queueName().split("\\.")[3];
+        assertEquals(aliceInstance, bobInstance, "one manager must use one ownership namespace");
         assertEquals(List.of(alice, bob), manager.subscribers());
-        assertEquals(List.of("mq.t04.orders.alice", "mq.t04.orders.bob"),
+        assertEquals(List.of(alice.queueName(), bob.queueName()),
                 new ArrayList<>(admin.queues.keySet()));
         for (Queue queue : admin.queues.values()) {
             assertFalse(queue.isDurable());
@@ -74,6 +82,75 @@ class SubscriberQueueManagerTest {
     }
 
     @Test
+    void unregisterKeepsOwnershipWhenDeleteReturnsFalseAndAllowsRetry() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        SubscriberQueue alice = manager.register("alice");
+        admin.failNextDelete = true;
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> manager.unregister("alice"));
+
+        assertTrue(failure.getMessage().contains(alice.queueName()), failure.getMessage());
+        assertEquals(List.of(alice), manager.subscribers());
+        assertTrue(admin.queues.containsKey(alice.queueName()),
+                "a failed delete must leave the broker queue and ownership mapping intact");
+        assertTrue(manager.unregister("alice"), "the retained subscriber must be retryable");
+        assertTrue(manager.subscribers().isEmpty());
+        assertFalse(admin.queues.containsKey(alice.queueName()));
+        assertEquals(List.of("declare:" + alice.queueName(), "delete:" + alice.queueName(),
+                "delete:" + alice.queueName()), admin.operations);
+    }
+
+    @Test
+    void closeContinuesAfterAFailedDeleteAndRetriesOnlyTheStillOwnedQueue() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        SubscriberQueue alice = manager.register("alice");
+        SubscriberQueue bob = manager.register("bob");
+        admin.failNextDelete = true;
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class, manager::close);
+
+        assertTrue(failure.getMessage().contains(alice.queueName()), failure.getMessage());
+        assertEquals(List.of(alice), manager.subscribers(),
+                "only the subscriber whose delete failed must remain owned");
+        assertTrue(admin.queues.containsKey(alice.queueName()));
+        assertFalse(admin.queues.containsKey(bob.queueName()));
+
+        manager.close();
+
+        assertTrue(manager.subscribers().isEmpty());
+        assertTrue(admin.queues.isEmpty());
+        assertEquals(List.of("declare:" + alice.queueName(), "declare:" + bob.queueName(),
+                "delete:" + alice.queueName(), "delete:" + bob.queueName(),
+                "delete:" + alice.queueName()), admin.operations);
+    }
+
+    @Test
+    void separateManagersInTheSameNamespaceNeverShareOrDeleteEachOthersQueues() {
+        InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
+        SubscriberQueueManager first = new SubscriberQueueManager(admin, "orders");
+        SubscriberQueueManager second = new SubscriberQueueManager(admin, "orders");
+
+        SubscriberQueue firstAlice = first.register("alice");
+        SubscriberQueue secondAlice = second.register("alice");
+
+        assertNotEquals(firstAlice.queueName(), secondAlice.queueName());
+        assertTrue(admin.queues.containsKey(firstAlice.queueName()));
+        assertTrue(admin.queues.containsKey(secondAlice.queueName()));
+        assertEquals(List.of(firstAlice), first.subscribers());
+        assertEquals(List.of(secondAlice), second.subscribers());
+
+        assertTrue(second.unregister("alice"));
+
+        assertFalse(admin.queues.containsKey(secondAlice.queueName()));
+        assertTrue(admin.queues.containsKey(firstAlice.queueName()),
+                "one manager must never delete another manager's queue");
+        assertEquals(List.of(firstAlice), first.subscribers());
+    }
+
+    @Test
     void rejectsInvalidNamesAndDuplicateRegistrationsBeforeSendingAdminCommands() {
         InMemoryAmqpAdmin admin = new InMemoryAmqpAdmin();
 
@@ -86,13 +163,14 @@ class SubscriberQueueManagerTest {
 
         assertThrows(IllegalStateException.class, () -> manager.register("alice"));
         assertEquals(1, admin.operations.size());
-        assertEquals(List.of("declare:mq.t04.orders.alice"), admin.operations);
+        assertEquals(List.of("declare:" + manager.subscribers().get(0).queueName()), admin.operations);
     }
 
     private static final class InMemoryAmqpAdmin implements AmqpAdmin {
 
         private final Map<String, Queue> queues = new LinkedHashMap<>();
         private final List<String> operations = new ArrayList<>();
+        private boolean failNextDelete;
 
         @Override
         public String declareQueue(Queue queue) {
@@ -104,6 +182,10 @@ class SubscriberQueueManagerTest {
         @Override
         public boolean deleteQueue(String queueName) {
             operations.add("delete:" + queueName);
+            if (failNextDelete) {
+                failNextDelete = false;
+                return false;
+            }
             return queues.remove(queueName) != null;
         }
 

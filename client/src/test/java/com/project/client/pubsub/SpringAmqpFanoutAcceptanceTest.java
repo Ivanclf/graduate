@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -210,6 +211,47 @@ class SpringAmqpFanoutAcceptanceTest {
             } finally {
                 try {
                     subscribers.close();
+                } finally {
+                    factory.destroy();
+                }
+            }
+        }
+    }
+
+    @Test
+    void managersSharingANamespaceDoNotAdoptOrDeleteEachOthersQueues() {
+        CachingConnectionFactory factory = factory();
+        RabbitAdmin admin = new RabbitAdmin(factory);
+        String namespace = "ownership-" + compactUuid();
+        SubscriberQueueManager first = new SubscriberQueueManager(admin, namespace);
+        SubscriberQueueManager replacement = new SubscriberQueueManager(admin, namespace);
+        try {
+            SubscriberQueue original = first.register("subscriber-0");
+            new RabbitTemplate(factory).send("", original.queueName(),
+                    MessageBuilder.withBody("older manager's message".getBytes(StandardCharsets.UTF_8))
+                            .build());
+            assertEquals(1, count(admin, original.queueName(), "QUEUE_MESSAGE_COUNT"));
+
+            SubscriberQueue separate = replacement.register("subscriber-0");
+
+            assertNotEquals(original.queueName(), separate.queueName());
+            assertEquals(1, count(admin, original.queueName(), "QUEUE_MESSAGE_COUNT"),
+                    "the replacement manager must leave the older manager's queue untouched");
+            assertEquals(0, count(admin, separate.queueName(), "QUEUE_MESSAGE_COUNT"),
+                    "the replacement subscriber must not inherit older ready messages");
+            assertTrue(replacement.unregister("subscriber-0"));
+            assertNull(admin.getQueueProperties(separate.queueName()));
+            assertNotNull(admin.getQueueProperties(original.queueName()),
+                    "unregistering in one manager must not delete another manager's queue");
+            assertEquals(1, count(admin, original.queueName(), "QUEUE_MESSAGE_COUNT"));
+            System.out.println("T04 REVIEW managers_shared_namespace=true distinct_queues=true"
+                    + " old_queue_retained=true old_messages_untouched=true");
+        } finally {
+            try {
+                replacement.close();
+            } finally {
+                try {
+                    first.close();
                 } finally {
                     factory.destroy();
                 }

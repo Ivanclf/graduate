@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
@@ -20,11 +21,19 @@ import java.util.regex.Pattern;
  * queue in {@link #subscribers()}. Multiple competing consumers may consume the same
  * subscriber queue; that queue is the unit of point-to-point delivery.</p>
  *
- * <p>This class owns only queues that it declared. Queue names start with
- * {@code mq.t04.<namespace>.}. Namespace and subscriber identifiers are restricted to
- * 1-64 ASCII letters, digits, {@code _} or {@code -} so the composed queue name is
- * unambiguous and short enough for the AMQP shortstr limit. A namespace identifies queue
- * ownership and must not be shared by two live managers. Instances are thread-safe for
+ * <p>Each manager generates a random instance identifier and includes it in every queue
+ * name: {@code mq.t04.<namespace>.<instanceId>.<subscriberId>}. The namespace is a
+ * human-readable label and may be reused by another manager; the instance identifier makes
+ * each manager's queues distinct, so a new or concurrent manager cannot adopt or delete an
+ * earlier manager's queues and messages. Namespace and subscriber identifiers are restricted
+ * to 1-64 ASCII letters, digits, {@code _} or {@code -}; the longest composed name is 169
+ * bytes, below the AMQP shortstr limit.</p>
+ *
+ * <p>Queues are intentionally non-exclusive and not auto-delete because separate consumer
+ * connections may share a subscriber's queue. A manager that terminates without calling
+ * {@link #close()} can therefore leave its non-durable queues at the broker until a broker
+ * restart or an administrator removes them. Their instance identifiers ensure that a later
+ * manager will not attach to those stranded queues. Instances are thread-safe for
  * registration/management calls; a publish snapshots the target list.</p>
  */
 public final class SubscriberQueueManager implements AutoCloseable {
@@ -34,13 +43,14 @@ public final class SubscriberQueueManager implements AutoCloseable {
 
     private final AmqpAdmin admin;
     private final String namespace;
+    private final String instanceId;
     private final Map<String, SubscriberQueue> subscribers = new LinkedHashMap<>();
 
     /**
      * Create an empty topology. No queue is declared until {@link #register(String)}.
      *
      * @param admin Spring AMQP admin connected to the shared broker
-     * @param namespace short name distinguishing this subscription group's queues
+     * @param namespace short descriptive label for this subscription group's queues
      */
     public SubscriberQueueManager(AmqpAdmin admin, String namespace) {
         this.admin = Objects.requireNonNull(admin, "admin");
@@ -49,6 +59,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
                     "namespace must match [A-Za-z0-9_-]{1,64}: " + namespace);
         }
         this.namespace = namespace;
+        this.instanceId = UUID.randomUUID().toString().replace("-", "");
     }
 
     /**
@@ -68,7 +79,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
         if (subscribers.containsKey(subscriberId)) {
             throw new IllegalStateException("subscriber '" + subscriberId + "' is already registered");
         }
-        String queueName = QUEUE_PREFIX + namespace + "." + subscriberId;
+        String queueName = QUEUE_PREFIX + namespace + "." + instanceId + "." + subscriberId;
         Queue queue = QueueBuilder.nonDurable(queueName).build();
         String declared = admin.declareQueue(queue);
         if (!queueName.equals(declared)) {
@@ -92,14 +103,21 @@ public final class SubscriberQueueManager implements AutoCloseable {
      * Stop publishing to one subscriber and delete its queue (including any ready
      * messages). Other subscribers are unaffected.
      *
-     * @return true when the subscriber was registered (its queue deletion was issued)
+     * @return true when the subscriber was registered and the broker accepted the deletion
+     * @throws IllegalStateException if the subscriber is registered but {@link AmqpAdmin}
+     *         returns {@code false} for the deletion; the subscriber is retained so the
+     *         deletion can be retried
      */
     public synchronized boolean unregister(String subscriberId) {
         SubscriberQueue subscriber = subscribers.get(subscriberId);
         if (subscriber == null) {
             return false;
         }
-        admin.deleteQueue(subscriber.queueName());
+        if (!admin.deleteQueue(subscriber.queueName())) {
+            throw new IllegalStateException("broker did not confirm deletion of subscriber '"
+                    + subscriberId + "' queue '" + subscriber.queueName()
+                    + "'; keeping ownership for retry");
+        }
         subscribers.remove(subscriberId);
         return true;
     }
