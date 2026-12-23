@@ -137,6 +137,7 @@ public final class QueueLog implements AutoCloseable {
                 active = target;
             }
             nextSequence = Math.addExact(nextSequence, contents.size());
+            target.unforced = true;
             return firstSequence;
         } catch (IOException | RuntimeException failure) {
             try {
@@ -220,6 +221,32 @@ public final class QueueLog implements AutoCloseable {
                 .map(segment -> new SegmentInfo(segment.baseSequence, segment.messageCount,
                         segment.size, segment.indexes.size()))
                 .toList();
+    }
+
+    /**
+     * Forces every batch appended through this instance that has not yet been forced,
+     * including older segments that have already been rolled. This is the data boundary
+     * used by the T06 durability benchmark: it calls {@link FileChannel#force(boolean)} with
+     * metadata enabled on the data file(s). Sparse indexes are advisory and are rebuilt
+     * from the data log when absent; index files and directory entries are not forced by
+     * this call. A failed force leaves that segment and later dirty segments eligible for a
+     * retry. Crash injection and the full recovery boundary are left to T08.
+     */
+    public synchronized void forceData() throws IOException {
+        ensureOpen();
+        for (Segment segment : segments) {
+            if (!segment.unforced) {
+                continue;
+            }
+            if (segment == active && segment.appendChannel != null) {
+                segment.appendChannel.force(true);
+            } else {
+                try (FileChannel channel = FileChannel.open(segment.dataPath, StandardOpenOption.WRITE)) {
+                    channel.force(true);
+                }
+            }
+            segment.unforced = false;
+        }
     }
 
     public RecoveryReport recoveryReport() {
@@ -541,6 +568,7 @@ public final class QueueLog implements AutoCloseable {
         private long messageCount;
         private long size;
         private FileChannel appendChannel;
+        private boolean unforced;
 
         private Segment(long baseSequence, Path dataPath, Path indexPath) {
             this.baseSequence = baseSequence;

@@ -1,0 +1,168 @@
+package com.project.mq.benchmark;
+
+import com.project.mq.storage.MessageContent;
+import com.project.mq.storage.QueueLog;
+
+import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * T06's single-writer group-commit coordinator for an otherwise synchronous {@link QueueLog}.
+ *
+ * <p>Callers submit one logical message and wait. One coordinator drains all requests that
+ * arrived while the previous group was being persisted, turns them into one batch, appends
+ * that batch and calls {@link QueueLog#forceData()} once. A caller returns only after the
+ * force covering its message has succeeded. With no concurrent callers a group contains one
+ * message; batching is demand-driven and adds no fixed linger time.</p>
+ *
+ * <p>This is the benchmark's storage-level implementation. It does not publish AMQP
+ * confirmations or run on the broker's network path (those boundaries are T08's concern).</p>
+ */
+public final class GroupCommitWriter implements AutoCloseable {
+
+    public static final int DEFAULT_MAX_GROUP_MESSAGES = 1024;
+
+    private final QueueLog log;
+    private final int maxGroupMessages;
+    private final Object monitor = new Object();
+    private final ArrayDeque<Request> pending = new ArrayDeque<>();
+    private final Thread coordinator;
+    private boolean accepting = true;
+    private Throwable failure;
+    private long committedGroups;
+    private long committedMessages;
+
+    public GroupCommitWriter(QueueLog log) {
+        this(log, DEFAULT_MAX_GROUP_MESSAGES);
+    }
+
+    public GroupCommitWriter(QueueLog log, int maxGroupMessages) {
+        this.log = Objects.requireNonNull(log, "log");
+        if (maxGroupMessages < 1) {
+            throw new IllegalArgumentException("maxGroupMessages must be positive: " + maxGroupMessages);
+        }
+        this.maxGroupMessages = maxGroupMessages;
+        this.coordinator = new Thread(this::coordinate, "t06-group-commit");
+        this.coordinator.setDaemon(true);
+        this.coordinator.start();
+    }
+
+    /**
+     * Submits one message and blocks until its group has been appended and forced.
+     *
+     * @return the zero-based log sequence assigned to this message
+     */
+    public long append(MessageContent message) throws IOException, InterruptedException {
+        Objects.requireNonNull(message, "message");
+        Request request = new Request(message);
+        synchronized (monitor) {
+            if (!accepting) {
+                throw new IllegalStateException("group commit writer is closed");
+            }
+            throwIfFailed();
+            pending.addLast(request);
+            monitor.notifyAll();
+            while (!request.completed) {
+                throwIfFailed();
+                monitor.wait();
+            }
+            return request.sequence;
+        }
+    }
+
+    public long committedGroups() {
+        synchronized (monitor) {
+            return committedGroups;
+        }
+    }
+
+    public long committedMessages() {
+        synchronized (monitor) {
+            return committedMessages;
+        }
+    }
+
+    /**
+     * Stops accepting new calls, lets the coordinator drain already accepted requests, and
+     * waits for it to stop. Idempotent. A failed coordinator stops immediately.
+     */
+    @Override
+    public void close() throws InterruptedException {
+        synchronized (monitor) {
+            accepting = false;
+            monitor.notifyAll();
+        }
+        if (Thread.currentThread() != coordinator) {
+            coordinator.join();
+        }
+    }
+
+    private void coordinate() {
+        while (true) {
+            List<Request> group;
+            synchronized (monitor) {
+                while (pending.isEmpty() && accepting) {
+                    try {
+                        monitor.wait();
+                    } catch (InterruptedException interrupted) {
+                        failure = interrupted;
+                        monitor.notifyAll();
+                        return;
+                    }
+                }
+                if (pending.isEmpty()) {
+                    return;
+                }
+                int size = Math.min(pending.size(), maxGroupMessages);
+                group = new ArrayList<>(size);
+                for (int i = 0; i < size; i++) {
+                    group.add(pending.removeFirst());
+                }
+            }
+
+            try {
+                List<MessageContent> messages = new ArrayList<>(group.size());
+                for (Request request : group) {
+                    messages.add(request.message);
+                }
+                long firstSequence = log.appendBatch(messages);
+                log.forceData();
+                synchronized (monitor) {
+                    for (int i = 0; i < group.size(); i++) {
+                        Request request = group.get(i);
+                        request.sequence = firstSequence + i;
+                        request.completed = true;
+                    }
+                    committedMessages = Math.addExact(committedMessages, group.size());
+                    committedGroups = Math.addExact(committedGroups, 1);
+                    monitor.notifyAll();
+                }
+            } catch (Throwable failed) {
+                synchronized (monitor) {
+                    failure = failed;
+                    monitor.notifyAll();
+                }
+                return;
+            }
+        }
+    }
+
+    private void throwIfFailed() throws IOException {
+        if (failure != null) {
+            throw new IOException("group commit failed: " + failure, failure);
+        }
+    }
+
+    private static final class Request {
+        private final MessageContent message;
+        private long sequence;
+        private boolean completed;
+
+        private Request(MessageContent message) {
+            this.message = message;
+        }
+    }
+}
