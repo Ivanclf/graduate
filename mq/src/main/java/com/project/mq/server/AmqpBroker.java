@@ -81,6 +81,7 @@ final class AmqpBroker {
     private final Map<String, QueueState> queues = new LinkedHashMap<>();
     private final Set<ChannelSession> channels = new LinkedHashSet<>();
     private final Map<Long, PendingBudget> pendingByConnection = new HashMap<>();
+    private final Set<String> pendingStorageDeletes = new LinkedHashSet<>();
 
     AmqpBroker(AmqpServerProperties properties) {
         this(properties, null);
@@ -382,6 +383,9 @@ final class AmqpBroker {
         }
         QueueState queue = queues.get(name);
         if (queue == null) {
+            if (pendingStorageDeletes.contains(name)) {
+                completePendingStorageDelete(name);
+            }
             if (command.passive()) {
                 throw AmqpChannelException.notFound("no queue '" + name + "' in vhost '/'", session.channel,
                         command.method());
@@ -437,6 +441,7 @@ final class AmqpBroker {
             if (logStore != null) {
                 try {
                     logStore.deleteQueue(name);
+                    pendingStorageDeletes.remove(name);
                 } catch (IOException failure) {
                     throw AmqpProtocolException.internalError(
                             "cannot remove durable queue log for '" + name + "'");
@@ -944,10 +949,37 @@ final class AmqpBroker {
         }
     }
 
-    /** Returns a storage-cleanup failure after memory state has already been removed. */
+    /**
+     * Deletes storage before touching the in-memory queue. A failure before the log store
+     * has written its deletion tombstone leaves the queue, consumers and ready messages
+     * intact. A {@link LogStore.DeletionTombstonedException} is the other call's own
+     * outcome: the old generation can never be reopened, so its in-memory state is removed
+     * and the failure is returned for the normal WARN / INTERNAL-ERROR reporting. A later
+     * declaration first finishes that cleanup.
+     */
     private IOException removeQueue(QueueState queue, boolean notifyConsumers) {
         if (queue.deleted || queues.get(queue.name) != queue) {
             return null;
+        }
+        IOException storageFailure = null;
+        if (queue.log != null && logStore != null) {
+            try {
+                logStore.deleteQueue(queue.name);
+            } catch (LogStore.DeletionTombstonedException failure) {
+                storageFailure = failure;
+            } catch (IOException failure) {
+                if (notifyConsumers) {
+                    // Only explicit queue.delete has a live caller that can retry after
+                    // receiving the storage error. Keep this queue fully usable for it.
+                    return failure;
+                }
+                // Automatic removal (owner connection closed / auto-delete) has no
+                // caller to retry. Remove the in-memory queue anyway — otherwise an
+                // exclusive queue becomes a permanently inaccessible ghost — and
+                // retry its storage cleanup on the next declaration.
+                pendingStorageDeletes.add(queue.name);
+                storageFailure = failure;
+            }
         }
         queues.remove(queue.name);
         queue.deleted = true;
@@ -960,14 +992,21 @@ final class AmqpBroker {
                 consumer.channel.sink.send(new BasicCancel(consumer.channel.channel, consumer.tag, true));
             }
         }
-        if (queue.log != null && logStore != null) {
-            try {
-                logStore.deleteQueue(queue.name);
-            } catch (IOException failure) {
-                return failure;
-            }
+        return storageFailure;
+    }
+
+    private void completePendingStorageDelete(String queueName) {
+        if (logStore == null) {
+            pendingStorageDeletes.remove(queueName);
+            return;
         }
-        return null;
+        try {
+            logStore.deleteQueue(queueName);
+        } catch (IOException failure) {
+            throw AmqpProtocolException.internalError(
+                    "cannot finish pending deletion of durable queue log for '" + queueName + "'");
+        }
+        pendingStorageDeletes.remove(queueName);
     }
 
     private QueueState requireQueue(ChannelSession session, String name, AmqpMethod method) {

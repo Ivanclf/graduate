@@ -4,6 +4,7 @@ import com.project.mq.protocol.AmqpCommand;
 import com.project.mq.protocol.AmqpCommand.BasicPublish;
 import com.project.mq.protocol.AmqpCommand.QueueDeclare;
 import com.project.mq.protocol.AmqpCommand.QueueDelete;
+import com.project.mq.protocol.AmqpChannelException;
 import com.project.mq.protocol.AmqpConstants;
 import com.project.mq.protocol.AmqpContentHeader;
 import com.project.mq.protocol.AmqpFrame;
@@ -15,6 +16,8 @@ import com.project.mq.storage.MessageContent;
 import com.project.mq.storage.QueueLog;
 import com.project.mq.storage.StoredMessage;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
@@ -285,6 +288,82 @@ class DurableQueueLogIntegrationTest {
             assertEquals(fresh, replacement.read(0).orElseThrow().content(),
                     "only the new generation may be visible after delete and re-declare");
             assertTrue(replacement.read(1).isEmpty());
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void failedDurableDeleteTombstonesTheOldGenerationAndRedeclarationStartsFresh() throws Exception {
+        Path root = tempDir.resolve("delete-failure-tombstone");
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), store);
+            AmqpBroker.ChannelSession session = broker.openChannel(1, 1, new RecordingSink());
+            broker.declare(session, declare("ephemeral", true));
+            MessageContent old = message(1, header(1, null, 2), List.of(bytes("A")));
+            publish(broker, session, "ephemeral", old);
+
+            QueueLog first = store.openQueue("ephemeral");
+            Path directory = store.queueDirectory("ephemeral");
+            Path data;
+            try (Stream<Path> files = Files.list(directory)) {
+                data = files.filter(path -> path.getFileName().toString().endsWith(".log"))
+                        .findFirst().orElseThrow();
+            }
+            assertEquals(1, first.nextSequence());
+
+            Files.setAttribute(data, "dos:readonly", true);
+            try {
+                assertThrows(AmqpProtocolException.class, () -> broker.delete(session,
+                        new QueueDelete(1, 0, "ephemeral", false, false, false)),
+                        "the failed durable delete must still report INTERNAL-ERROR");
+            } finally {
+                Files.setAttribute(data, "dos:readonly", false);
+            }
+
+            assertThrows(AmqpChannelException.class, () -> broker.declare(session,
+                    new QueueDeclare(1, 0, "ephemeral", true, true, false, false, false, Map.of())),
+                    "the failed delete must not leave a stale queue visible in memory");
+
+            AmqpBroker.Declaration redeclared = broker.declare(session, declare("ephemeral", true));
+            assertEquals(0, redeclared.messageCount());
+            QueueLog replacement = store.openQueue("ephemeral");
+            assertNotSame(first, replacement,
+                    "completing the pending cleanup must produce a new log generation");
+            assertEquals(0, replacement.nextSequence(),
+                    "the redeclared durable queue must not inherit the old generation's sequence");
+            assertTrue(replacement.read(0).isEmpty(),
+                    "the old generation's readable message must be gone before the new queue exists");
+
+            MessageContent fresh = message(1, header(1, null, 2), List.of(bytes("B")));
+            publish(broker, session, "ephemeral", fresh);
+            assertEquals(1, replacement.nextSequence());
+            assertEquals(fresh, replacement.read(0).orElseThrow().content());
+            assertTrue(replacement.read(1).isEmpty());
+        }
+    }
+
+    @Test
+    void exclusiveCleanupThatFailsBeforeTheMarkerCanBeRetriedByANewDeclaration() throws Exception {
+        Path root = tempDir.resolve("exclusive-cleanup-retry");
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), store);
+            AmqpBroker.ChannelSession owner = broker.openChannel(1, 1, new RecordingSink());
+            broker.declare(owner, new QueueDeclare(1, 0, "locked", false, true, true, false, false, Map.of()));
+            publish(broker, owner, "locked", message(1, header(3, null, 2), List.of(bytes("old"))));
+
+            Path markerPath = store.queueDirectory("locked").resolve(".deleting");
+            Files.createDirectory(markerPath);
+            broker.connectionClosed(1);
+            Files.delete(markerPath);
+
+            AmqpBroker.ChannelSession next = broker.openChannel(2, 1, new RecordingSink());
+            AmqpBroker.Declaration redeclared = broker.declare(next,
+                    new QueueDeclare(2, 0, "locked", false, true, true, false, false, Map.of()));
+            assertEquals(0, redeclared.messageCount(),
+                    "the owner is gone; cleanup must be retryable by a later declaration, not RESOURCE-LOCKED");
+            QueueLog replacement = store.openQueue("locked");
+            assertEquals(0, replacement.nextSequence());
+            assertTrue(replacement.read(0).isEmpty());
         }
     }
 

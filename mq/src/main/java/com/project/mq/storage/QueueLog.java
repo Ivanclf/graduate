@@ -73,6 +73,9 @@ public final class QueueLog implements AutoCloseable {
         boolean constructed = false;
         try {
             this.writerLock = tryAcquireWriterLock();
+            if (Files.exists(this.directory.resolve(LogStore.DELETION_MARKER))) {
+                throw new PendingDeletionException(this.directory);
+            }
             Recovery recovery = recover();
             this.segments.addAll(recovery.segments());
             this.nextSequence = recovery.nextSequence();
@@ -273,7 +276,18 @@ public final class QueueLog implements AutoCloseable {
                 continue;
             }
             if (segment == active && segment.appendChannel != null) {
-                segment.appendChannel.force(true);
+                FileChannel channel = segment.appendChannel;
+                try {
+                    channel.force(true);
+                } catch (IOException failure) {
+                    // A closed channel (for example ClosedByInterruptException) can never
+                    // recover by itself. Drop the stale pointer and leave unforced set so
+                    // the next forceData call uses the independent-channel path below.
+                    if (!channel.isOpen()) {
+                        segment.appendChannel = null;
+                    }
+                    throw failure;
+                }
             } else {
                 try (FileChannel channel = FileChannel.open(segment.dataPath, StandardOpenOption.WRITE)) {
                     channel.force(true);
@@ -285,6 +299,27 @@ public final class QueueLog implements AutoCloseable {
 
     public RecoveryReport recoveryReport() {
         return recoveryReport;
+    }
+
+    /**
+     * Called by LogStore.deleteQueue for a cached log. Writes the deletion marker only
+     * while this instance still owns the writer lock, so a closed stale cache entry
+     * cannot tombstone a directory that another store has since reopened. Returns false
+     * without side effects when this instance no longer owns the writer lock.
+     */
+    synchronized boolean prepareForDeletion() throws IOException {
+        if (closed || writerLock == null || !writerLock.isValid()) {
+            return false;
+        }
+        try {
+            LogStore.writeDeletionMarker(directory);
+        } catch (IOException failure) {
+            if (!Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER))) {
+                throw failure;
+            }
+            // The marker exists (possibly from a force error); the tombstone is present.
+        }
+        return true;
     }
 
     @Override
@@ -733,6 +768,13 @@ public final class QueueLog implements AutoCloseable {
 
         private InvalidBatchException(String message, Throwable cause) {
             super(message, cause);
+        }
+    }
+
+    /** The directory carries a pending deletion marker; it must be cleaned before reopening. */
+    static final class PendingDeletionException extends IOException {
+        private PendingDeletionException(Path directory) {
+            super("queue log has a pending deletion marker: " + directory);
         }
     }
 }

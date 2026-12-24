@@ -51,6 +51,32 @@ class QueueLogRecoveryTest {
     }
 
     @Test
+    void forceDataRetriesWithAFreshChannelAfterTheActiveAppendChannelWasClosed() throws Exception {
+        Path directory = tempDir.resolve("force-after-closed-channel");
+        MessageContent first = message(11);
+        MessageContent second = message(12);
+
+        try (QueueLog log = new QueueLog(directory, LogConfig.defaults())) {
+            assertEquals(0, log.append(first));
+            closeAppendChannel(log);
+
+            assertThrows(IOException.class, log::forceData,
+                    "the first force on the cached closed channel must report the I/O failure");
+            log.forceData();
+
+            assertEquals(1, log.append(second), "the log must remain appendable after the failed force");
+            log.forceData();
+        }
+
+        try (QueueLog reopened = new QueueLog(directory, LogConfig.defaults())) {
+            assertEquals(2, reopened.recoveryReport().messages());
+            assertEquals(0, reopened.recoveryReport().discardedTailBytes());
+            assertArrayEquals(first.body(), reopened.read(0).orElseThrow().content().body());
+            assertArrayEquals(second.body(), reopened.read(1).orElseThrow().content().body());
+        }
+    }
+
+    @Test
     void failedRollbackPoisonsTheLogThenReopenKeepsOnlyTheDurablePrefix() throws Exception {
         Path directory = tempDir.resolve("failed-rollback");
         MessageContent first = message(4);
