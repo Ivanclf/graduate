@@ -3,6 +3,11 @@ package com.project.mq.storage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.project.mq.protocol.AmqpFrame;
+import com.project.mq.protocol.AmqpFrameType;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
@@ -125,6 +130,76 @@ class LogStoreDurableMetadataTest {
             try (var files = Files.list(directory)) {
                 assertEquals(List.of(".lock"), files.map(path -> path.getFileName().toString()).toList());
             }
+
+            // The public registration path also finishes a tombstone instead of
+            // returning success while leaving a stale marker for the next scan.
+            Files.writeString(directory.resolve("orphaned.log"), "old");
+            Files.writeString(directory.resolve(LogStore.DELETION_MARKER), "tombstone");
+            store.registerDurableQueue(definition);
+            assertEquals(List.of(definition), store.durableQueueDefinitions());
+            assertFalse(Files.exists(directory.resolve("orphaned.log")));
+            assertFalse(Files.exists(directory.resolve(LogStore.DELETION_MARKER)));
         }
+    }
+
+    @Test
+    void nonEmptyLegacyLogWithoutMetadataIsRejectedInsteadOfAdoptedByANewDeclaration() throws Exception {
+        Path root = tempDir.resolve("legacy-no-metadata");
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            QueueLog legacy = store.openQueue("legacy.orders");
+            legacy.append(message("old-consumed"));
+            legacy.append(message("old-pending"));
+            legacy.acknowledge(0);
+
+            CorruptedLogException scan = assertThrows(CorruptedLogException.class,
+                    store::durableQueueDefinitions);
+            assertTrue(scan.getMessage().contains("queue.meta is missing"), scan.getMessage());
+            assertThrows(CorruptedLogException.class, () -> store.registerDurableQueue(
+                    new QueueDefinition("legacy.orders", false, false, Map.of())));
+            assertFalse(Files.exists(store.queueDirectory("legacy.orders").resolve(QueueMetadataFile.FILE_NAME)));
+            assertEquals(2, legacy.nextSequence());
+            assertFalse(legacy.isAcknowledged(1), "the legacy unacked message remains untouched and unclaimed");
+            assertTrue(legacy.isAcknowledged(0));
+        }
+
+        try (LogStore reopened = new LogStore(root, LogConfig.defaults())) {
+            assertThrows(CorruptedLogException.class, reopened::durableQueueDefinitions);
+            assertThrows(CorruptedLogException.class, () -> reopened.registerDurableQueue(
+                    new QueueDefinition("legacy.orders", true, true, Map.of())));
+            QueueLog untouched = reopened.openQueue("legacy.orders");
+            assertEquals(2, untouched.nextSequence());
+            assertEquals("old-pending", new String(untouched.read(1).orElseThrow().content().body(),
+                    StandardCharsets.UTF_8));
+            assertFalse(Files.exists(reopened.queueDirectory("legacy.orders").resolve(QueueMetadataFile.FILE_NAME)));
+        }
+    }
+
+    @Test
+    void emptyLegacyDirectoryWithOnlyItsLockCanBeAdoptedByARealDeclaration() throws Exception {
+        Path root = tempDir.resolve("legacy-empty-directory");
+        QueueDefinition definition = new QueueDefinition("fresh.after.upgrade", false, false, Map.of());
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            store.openQueue("fresh.after.upgrade");
+            assertTrue(store.durableQueueDefinitions().isEmpty(),
+                    "a lock-only directory contains no data that could be mixed with a new generation");
+            store.registerDurableQueue(definition);
+            assertEquals(List.of(definition), store.durableQueueDefinitions());
+        }
+        try (LogStore reopened = new LogStore(root, LogConfig.defaults())) {
+            assertEquals(List.of(definition), reopened.durableQueueDefinitions());
+        }
+    }
+
+    private static MessageContent message(String value) {
+        byte[] body = value.getBytes(StandardCharsets.UTF_8);
+        byte[] header = ByteBuffer.allocate(15)
+                .putShort((short) 60)
+                .putShort((short) 0)
+                .putLong(body.length)
+                .putShort((short) 0x1000)
+                .put((byte) 2)
+                .array();
+        return new MessageContent(List.of(new AmqpFrame(AmqpFrameType.HEADER, 1, header),
+                new AmqpFrame(AmqpFrameType.BODY, 1, body)));
     }
 }

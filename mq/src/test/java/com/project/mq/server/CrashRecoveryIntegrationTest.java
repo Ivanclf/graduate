@@ -22,9 +22,11 @@ import com.project.mq.storage.LogConfig;
 import com.project.mq.storage.LogStore;
 import com.project.mq.storage.MessageContent;
 import com.project.mq.storage.QueueDefinition;
+import com.project.mq.storage.QueueLog;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -34,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -256,6 +259,100 @@ class CrashRecoveryIntegrationTest {
         }
     }
 
+    @Test
+    void dataForceFailureAfterAppendEmitsNoPublisherConfirmAndLeavesTheMessageUncertainReady()
+            throws Exception {
+        Path root = tempDir.resolve("confirm-force-failure");
+        try (LogStore store = new LogStore(root, new LogConfig(120, 4096, 1024 * 1024))) {
+            AmqpBroker broker = new AmqpBroker(properties(), store);
+            RecordingSink sink = new RecordingSink();
+            AmqpBroker.ChannelSession session = broker.openChannel(1, 1, sink);
+            broker.declare(session, new QueueDeclare(1, 0, "confirm.force.fault", false, true, false,
+                    false, false, Map.of()));
+            publish(broker, session, "confirm.force.fault", persistent("a".repeat(64)));
+            publish(broker, session, "confirm.force.fault", persistent("b".repeat(64)));
+            QueueLog log = store.openQueue("confirm.force.fault");
+            assertEquals(2, log.segments().size(), "the small configured segments are both dirty");
+            Path firstData;
+            try (var files = Files.list(store.queueDirectory("confirm.force.fault"))) {
+                firstData = files.filter(path -> path.getFileName().toString().endsWith(".log"))
+                        .sorted().findFirst().orElseThrow();
+            }
+            Path moved = firstData.resolveSibling("temporarily-unforceable.bin");
+            Files.move(firstData, moved);
+            try {
+                broker.confirmSelect(session, new ConfirmSelect(1, false));
+                assertEquals(1, sink.commandsOf(ConfirmSelectOk.class).size());
+                assertThrows(AmqpProtocolException.class,
+                        () -> publish(broker, session, "confirm.force.fault", persistent("c".repeat(64))));
+                assertTrue(sink.commandsOf(BasicAck.class).isEmpty(),
+                        "a successful append whose data/directory force failed is not positively confirmed");
+                assertEquals(3, log.nextSequence(), "the third append already owns seq 2 before force");
+                assertTrue(log.read(2).isPresent());
+                assertEquals(3, broker.declare(session, new QueueDeclare(1, 0, "confirm.force.fault",
+                        true, true, false, false, false, Map.of())).messageCount(),
+                        "the already-appended uncertain message stays visible in memory without a confirm");
+            } finally {
+                Files.move(moved, firstData);
+            }
+            log.forceData();
+        }
+    }
+
+    @Test
+    void recoveredMessagesKeepRawPropertiesFragmentedBodiesAndLogOrder() throws Exception {
+        Path root = tempDir.resolve("recover-raw-properties");
+        byte[] splitBody = "a body delivered in three persisted fragments".getBytes(StandardCharsets.UTF_8);
+        byte[] splitHeader = persistentHeader(splitBody.length, "text/plain;charset=UTF-8");
+        MessageContent split = new MessageContent(List.of(
+                new AmqpFrame(AmqpFrameType.HEADER, 1, splitHeader),
+                new AmqpFrame(AmqpFrameType.BODY, 1, java.util.Arrays.copyOfRange(splitBody, 0, 7)),
+                new AmqpFrame(AmqpFrameType.BODY, 1, java.util.Arrays.copyOfRange(splitBody, 7, 23)),
+                new AmqpFrame(AmqpFrameType.BODY, 1,
+                        java.util.Arrays.copyOfRange(splitBody, 23, splitBody.length))));
+        byte[] emptyHeader = persistentHeader(0, "application/x-empty");
+        MessageContent empty = new MessageContent(List.of(new AmqpFrame(AmqpFrameType.HEADER, 1, emptyHeader)));
+        MessageContent last = persistent("last message");
+
+        try (LogStore first = new LogStore(root, LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), first);
+            RecordingSink sink = new RecordingSink();
+            AmqpBroker.ChannelSession session = broker.openChannel(1, 1, sink);
+            broker.declare(session, new QueueDeclare(1, 0, "recover.raw", false, true, false, false,
+                    false, Map.of()));
+            publish(broker, session, "recover.raw", split);
+            publish(broker, session, "recover.raw", empty);
+            publish(broker, session, "recover.raw", last);
+        }
+
+        try (LogStore reopened = new LogStore(root, LogConfig.defaults())) {
+            AmqpBroker recovered = new AmqpBroker(properties(), reopened);
+            RecordingSink sink = new RecordingSink();
+            AmqpBroker.ChannelSession session = recovered.openChannel(700, 1, sink);
+            assertEquals(3, recovered.declare(session, new QueueDeclare(1, 0, "recover.raw", true, true,
+                    false, false, false, Map.of())).messageCount());
+
+            BasicGetOk first = get(recovered, sink, session, "recover.raw", false);
+            assertEquals("", first.exchange());
+            assertEquals("recover.raw", first.routingKey());
+            assertFalse(first.redelivered());
+            assertArrayEquals(splitHeader, sink.headers.get(0));
+            assertArrayEquals(splitBody, sink.bodies.get(0));
+
+            BasicGetOk second = get(recovered, sink, session, "recover.raw", false);
+            assertEquals("", second.exchange());
+            assertEquals("recover.raw", second.routingKey());
+            assertFalse(second.redelivered());
+            assertArrayEquals(emptyHeader, sink.headers.get(1));
+            assertArrayEquals(new byte[0], sink.bodies.get(1));
+
+            BasicGetOk third = get(recovered, sink, session, "recover.raw", false);
+            assertEquals("last message", body(third, sink));
+            assertFalse(third.redelivered());
+            recovered.ack(session, new BasicAck(1, 3, true));
+        }
+    }
+
     private static BasicGetOk get(AmqpBroker broker, RecordingSink sink, AmqpBroker.ChannelSession session,
                                   String queue, boolean noAck) {
         broker.basicGet(session, new BasicGet(1, 0, queue, noAck));
@@ -288,6 +385,21 @@ class CrashRecoveryIntegrationTest {
                 new AmqpFrame(AmqpFrameType.BODY, 1, body)));
     }
 
+    private static byte[] persistentHeader(int bodySize, String contentType) {
+        byte[] type = contentType.getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream header = new ByteArrayOutputStream();
+        header.writeBytes(ByteBuffer.allocate(14)
+                .putShort((short) 60)
+                .putShort((short) 0)
+                .putLong(bodySize)
+                .putShort((short) 0x9000)
+                .array());
+        header.write(type.length);
+        header.writeBytes(type);
+        header.write(2);
+        return header.toByteArray();
+    }
+
     private static AmqpServerProperties properties() {
         AmqpServerProperties properties = new AmqpServerProperties();
         properties.setMaxMessageSize(1_048_576);
@@ -298,6 +410,7 @@ class CrashRecoveryIntegrationTest {
     private static final class RecordingSink implements AmqpBroker.Sink {
         private final List<AmqpCommand> commands = new ArrayList<>();
         private final List<byte[]> bodies = new ArrayList<>();
+        private final List<byte[]> headers = new ArrayList<>();
 
         @Override
         public void send(AmqpCommand command) {
@@ -306,6 +419,7 @@ class CrashRecoveryIntegrationTest {
 
         @Override
         public void sendContent(byte[] headerPayload, byte[] body) {
+            headers.add(headerPayload.clone());
             bodies.add(body);
         }
 

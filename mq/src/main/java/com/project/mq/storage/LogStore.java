@@ -102,14 +102,22 @@ public final class LogStore implements AutoCloseable {
             throw new IOException("durable queue path is not a directory: " + directory);
         }
         Files.createDirectories(directory);
+        if (Files.exists(directory.resolve(DELETION_MARKER), LinkOption.NOFOLLOW_LINKS)) {
+            deleteGenerationAt(directory, false);
+        }
         Optional<QueueDefinition> existing = QueueMetadataFile.read(directory);
         if (existing.isPresent() && !existing.get().equals(definition)) {
             throw new CorruptedLogException("durable queue metadata disagrees with declaration for '"
                     + definition.name() + "' in " + directory);
         }
         if (existing.isEmpty()) {
+            if (hasGenerationWithoutMetadata(directory)) {
+                throw new CorruptedLogException("queue.meta is missing for non-empty durable queue generation in "
+                        + directory + "; refusing to adopt legacy data under a new declaration");
+            }
             QueueMetadataFile.write(directory, definition);
         }
+        Files.deleteIfExists(QueueMetadataFile.temporaryPath(directory));
         AckCheckpointFile.forceDirectory(root);
     }
 
@@ -139,6 +147,10 @@ public final class LogStore implements AutoCloseable {
             }
             Optional<QueueDefinition> metadata = QueueMetadataFile.read(directory);
             if (metadata.isEmpty()) {
+                if (hasGenerationWithoutMetadata(directory)) {
+                    throw new CorruptedLogException("queue.meta is missing for non-empty durable queue generation in "
+                            + directory + "; refusing to recover or overwrite an unidentifiable legacy generation");
+                }
                 continue;
             }
             QueueDefinition definition = metadata.get();
@@ -149,6 +161,23 @@ public final class LogStore implements AutoCloseable {
             definitions.add(definition);
         }
         return List.copyOf(definitions);
+    }
+
+    /**
+     * A durable generation leaves data, index or checkpoint artifacts. A directory with
+     * only its stable lock inode (and possibly an uncommitted metadata temp) has never
+     * committed a durable generation and may be adopted by the first real declaration.
+     * Non-empty artifacts without {@code queue.meta} are deliberately fail-closed: T05/T07
+     * logs did not record their queue name or attributes, so silently choosing the next
+     * declaration would mix two generations and resurrect unacknowledged old messages.
+     */
+    private static boolean hasGenerationWithoutMetadata(Path directory) throws IOException {
+        try (var entries = Files.list(directory)) {
+            return entries.anyMatch(path -> {
+                String name = path.getFileName().toString();
+                return !name.equals(".lock") && !name.equals(QueueMetadataFile.TEMP_FILE_NAME);
+            });
+        }
     }
 
     /**

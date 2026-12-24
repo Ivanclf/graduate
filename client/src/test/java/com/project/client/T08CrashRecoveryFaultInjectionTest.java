@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.HexFormat;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -79,10 +81,15 @@ class T08CrashRecoveryFaultInjectionTest {
         Path resultDir = Path.of(System.getProperty("mq.t08.result.dir",
                 Path.of("target", "t08-fault-injection").toString())).toAbsolutePath().normalize();
         Files.createDirectories(resultDir);
+        for (String derived : List.of("cycles.csv", "deliveries.csv", "confirms.csv", "summary.txt",
+                "broker.log")) {
+            Files.deleteIfExists(resultDir.resolve(derived));
+        }
         Path brokerLog = resultDir.resolve("broker.log");
-        Files.deleteIfExists(brokerLog);
         Path storage = tempDir.resolve("durable-storage");
         Path jar = locateBrokerJar();
+        String runId = System.getProperty("mq.t08.run.id", "direct-" + seed);
+        String jarDigest = sha256(jar);
         List<Scenario> schedule = shuffledBalancedSchedule(cycles, seed);
         List<CycleResult> results = new ArrayList<>();
         List<DeliveryObservation> deliveries = new ArrayList<>();
@@ -116,6 +123,10 @@ class T08CrashRecoveryFaultInjectionTest {
                         AtomicInteger killerExit = new AtomicInteger(Integer.MIN_VALUE);
                         AtomicReference<Throwable> killerFailure = new AtomicReference<>();
                         BrokerProcess doomed = broker;
+                        // Anchor every in-flight sample with one observed confirm, then race
+                        // the remaining publishes against the randomized real process kill.
+                        publish(channel, tracker, cycle, 0);
+                        tracker.awaitConfirmedCount(1, CONFIRM_TIMEOUT.toMillis());
                         Thread killer = new Thread(() -> {
                             try {
                                 Thread.sleep(jitterMillis);
@@ -126,7 +137,7 @@ class T08CrashRecoveryFaultInjectionTest {
                         }, "t08-killer-" + cycle);
                         killer.setDaemon(true);
                         killer.start();
-                        for (int index = 0; index < publishCount; index++) {
+                        for (int index = 1; index < publishCount; index++) {
                             if (!connection.isOpen()) {
                                 break;
                             }
@@ -277,7 +288,8 @@ class T08CrashRecoveryFaultInjectionTest {
                     // Continue to persist raw rows only for this cycle, then fail fast before
                     // entering another cycle whose preconditions may no longer be clean.
                     writeCsvAndSummary(resultDir, seed, cycles, forcedKills, results, deliveries, confirmations,
-                            List.of("cycle " + cycle + " failed: " + String.join("; ", data.failures)));
+                            List.of("cycle " + cycle + " failed: " + String.join("; ", data.failures)),
+                            runId, jarDigest);
                     fail("cycle " + cycle + " (" + scenario + ") failed: "
                             + String.join("; ", data.failures));
                 }
@@ -288,12 +300,13 @@ class T08CrashRecoveryFaultInjectionTest {
 
         List<String> failures = results.stream().filter(result -> !result.passed)
                 .map(result -> "cycle " + result.cycle + ": " + result.failure).toList();
-        writeCsvAndSummary(resultDir, seed, cycles, forcedKills, results, deliveries, confirmations, failures);
+        writeCsvAndSummary(resultDir, seed, cycles, forcedKills, results, deliveries, confirmations, failures,
+                runId, jarDigest);
         assertTrue(failures.isEmpty(), String.join("\n", failures));
         assertEquals(cycles, forcedKills, "exactly one experimental force-kill per completed cycle");
         assertTrue(results.stream().allMatch(result -> result.passed));
         assertTrue(Files.isRegularFile(resultDir.resolve("summary.txt")));
-        System.out.println("T08 FAULT INJECTION cycles=" + cycles + " seed=" + seed
+        System.out.println("T08 FAULT INJECTION run_id=" + runId + " cycles=" + cycles + " seed=" + seed
                 + " forced_kills=" + forcedKills
                 + " confirmed=" + results.stream().mapToInt(result -> result.confirmedCount).sum()
                 + " duplicates=" + results.stream().mapToInt(result -> result.duplicateDeliveries).sum()
@@ -383,7 +396,8 @@ class T08CrashRecoveryFaultInjectionTest {
                                             List<CycleResult> results,
                                             List<DeliveryObservation> deliveries,
                                             List<ConfirmationObservation> confirmations,
-                                            List<String> failures) throws IOException {
+                                            List<String> failures, String runId, String jarSha256)
+            throws IOException {
         try (BufferedWriter out = Files.newBufferedWriter(resultDir.resolve("cycles.csv"), StandardCharsets.UTF_8)) {
             out.write("cycle,scenario,jitter_ms,attempted,confirmed,unconfirmed_recovered,pre_delivered,"
                     + "acked_sent,unacked_required,recovered,redelivered_flag_true,duplicate_deliveries,"
@@ -411,6 +425,8 @@ class T08CrashRecoveryFaultInjectionTest {
         try (BufferedWriter out = Files.newBufferedWriter(resultDir.resolve("summary.txt"), StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
             out.write("T08 random forced-termination fault injection\n");
+            out.write("run_id=" + runId + "\n");
+            out.write("jar_sha256=" + jarSha256 + "\n");
             out.write("seed=" + seed + "\n");
             out.write("requested_cycles=" + cycles + "\n");
             out.write("completed_cycles=" + results.size() + "\n");
@@ -439,6 +455,14 @@ class T08CrashRecoveryFaultInjectionTest {
                     out.write(failure + "\n");
                 }
             }
+        }
+    }
+
+    private static String sha256(Path file) throws IOException {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
         }
     }
 
@@ -658,25 +682,39 @@ class T08CrashRecoveryFaultInjectionTest {
             builder.redirectErrorStream(true);
             builder.redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile()));
             Process process = builder.start();
-            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
-            IOException lastConnectFailure = null;
-            while (System.nanoTime() < deadline) {
-                if (!process.isAlive()) {
-                    throw new IOException("broker JVM exited during startup with code " + process.exitValue()
-                            + "; see " + log);
+            boolean returned = false;
+            try {
+                long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+                IOException lastConnectFailure = null;
+                while (System.nanoTime() < deadline) {
+                    if (!process.isAlive()) {
+                        throw new IOException("broker JVM exited during startup with code " + process.exitValue()
+                                + "; see " + log);
+                    }
+                    try (Socket probe = new Socket()) {
+                        probe.connect(new InetSocketAddress("127.0.0.1", port), 200);
+                        BrokerProcess started = new BrokerProcess(process, port);
+                        returned = true;
+                        return started;
+                    } catch (IOException notReady) {
+                        lastConnectFailure = notReady;
+                    }
+                    Thread.sleep(25);
                 }
-                try (Socket probe = new Socket()) {
-                    probe.connect(new InetSocketAddress("127.0.0.1", port), 200);
-                    return new BrokerProcess(process, port);
-                } catch (IOException notReady) {
-                    lastConnectFailure = notReady;
+                throw new IOException("broker did not listen on port " + port + " within 30s; see " + log,
+                        lastConnectFailure);
+            } finally {
+                if (!returned) {
+                    if (process.isAlive()) {
+                        process.destroyForcibly();
+                    }
+                    try {
+                        process.waitFor(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
-                Thread.sleep(25);
             }
-            process.destroyForcibly();
-            process.waitFor(5, TimeUnit.SECONDS);
-            throw new IOException("broker did not listen on port " + port + " within 30s; see " + log,
-                    lastConnectFailure);
         }
 
         private int port() {
@@ -689,9 +727,16 @@ class T08CrashRecoveryFaultInjectionTest {
 
         /** Real OS-level forced termination (TerminateProcess on Windows), then wait for exit. */
         private int forceKill() throws Exception {
+            if (!process.isAlive()) {
+                throw new AssertionError("broker exited before the requested force-kill with code "
+                        + process.exitValue() + "; the cycle cannot be counted as an injected kill");
+            }
             process.destroyForcibly();
             if (!process.waitFor(15, TimeUnit.SECONDS)) {
                 throw new IOException("force-killed broker did not exit within 15s");
+            }
+            if (process.isAlive()) {
+                throw new IOException("force-killed broker is still alive");
             }
             return process.exitValue();
         }
