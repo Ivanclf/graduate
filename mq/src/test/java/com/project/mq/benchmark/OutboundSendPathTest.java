@@ -89,6 +89,14 @@ class OutboundSendPathTest {
                     assertArrayEquals(java.util.Arrays.copyOfRange(message.body(),
                                     nextOffset, nextOffset + plan.payloadLength()), actual,
                             "refragmentation must preserve every byte in order at frame-max " + frameMax);
+                    if (frameMax == 8_192) {
+                        assertTrue(plan.slices().get(0).length() < message.bodySlices().get(0).length(),
+                                "a target BODY frame must split a larger source BODY payload");
+                    }
+                    if (frameMax == 131_072) {
+                        assertTrue(plan.slices().size() > 1,
+                                "a target BODY frame must be able to coalesce several source payload spans");
+                    }
                     nextOffset += plan.payloadLength();
                 }
             }
@@ -141,8 +149,8 @@ class OutboundSendPathTest {
         Path output = tempDir.resolve("output");
         Path data = tempDir.resolve("data");
         List<SendPathBenchmark.PayloadCase> payloads = List.of(
-                new SendPathBenchmark.PayloadCase(8_191, 4, 8_192),
-                new SendPathBenchmark.PayloadCase(20_000, 3, 8_192));
+                new SendPathBenchmark.PayloadCase(8_191, 2_048, 65_536),
+                new SendPathBenchmark.PayloadCase(20_000, 2_048, 8_192));
         List<Integer> frameMaxes = List.of(8_192, 65_536);
 
         SendPathBenchmark.runMatrix(output, data, "unit-test", 1, "run-unit-test",
@@ -165,13 +173,17 @@ class OutboundSendPathTest {
         assertTrue(Files.readString(output.resolve("metadata.txt")).contains("warmup_runs_per_path_and_configuration=1"));
         assertTrue(Files.readString(output.resolve("metadata.txt")).contains("process_cpu_scope="));
         assertTrue(Files.readString(output.resolve("metadata.txt")).contains("file_region_path="));
+        assertTrue(Files.readString(output.resolve("metadata.txt")).contains("source_frame_maxes=[65536, 8192]"));
+        assertTrue(Files.readString(output.resolve("metadata.txt")).contains("claim_scope="));
+        assertTrue(Files.readString(output.resolve("metadata.txt")).contains("runtimeArtifactSha256="));
 
         java.util.Map<String, List<Long>> samplesByConfiguration = new java.util.HashMap<>();
         for (int i = 1; i < samples.size(); i++) {
             String[] row = samples.get(i).split(",", -1);
-            assertEquals(6, row.length);
-            samplesByConfiguration.computeIfAbsent(row[0] + "|" + row[1] + "|" + row[2],
-                    ignored -> new ArrayList<>()).add(Long.parseLong(row[5]));
+            assertEquals(7, row.length);
+            samplesByConfiguration.computeIfAbsent(
+                    row[0] + "|" + row[1] + "|" + row[2] + "|" + row[3],
+                    ignored -> new ArrayList<>()).add(Long.parseLong(row[6]));
         }
 
         for (int i = 1; i < raw.size(); i++) {
@@ -181,14 +193,21 @@ class OutboundSendPathTest {
             assertEquals(summaryHeader.length, aggregate.length);
             String path = value(row, rawColumns, "path");
             int bodyBytes = Integer.parseInt(value(row, rawColumns, "body_bytes"));
+            int sourceFrameMax = Integer.parseInt(value(row, rawColumns, "source_frame_max"));
             int frameMax = Integer.parseInt(value(row, rawColumns, "frame_max"));
             int messages = Integer.parseInt(value(row, rawColumns, "messages"));
-            int expectedMessages = payloads.stream()
-                    .filter(payload -> payload.bodyBytes() == bodyBytes)
-                    .findFirst().orElseThrow().messages();
+            SendPathBenchmark.PayloadCase payload = payloads.stream()
+                    .filter(candidate -> candidate.bodyBytes() == bodyBytes
+                            && candidate.sourceFrameMax() == sourceFrameMax)
+                    .findFirst().orElseThrow();
+            int expectedMessages = payload.messages();
+            int expectedWindow = SendPathBenchmark.windowMessages(bodyBytes, expectedMessages);
             int expectedFrames = (bodyBytes + (frameMax - AmqpConstants.FRAME_OVERHEAD) - 1)
                     / (frameMax - AmqpConstants.FRAME_OVERHEAD);
             assertEquals(expectedMessages, messages);
+            assertEquals(expectedWindow, Integer.parseInt(value(row, rawColumns, "window_messages")));
+            assertTrue(expectedWindow < expectedMessages,
+                    "the smoke matrix must cross at least one window permit boundary");
             assertEquals(expectedFrames, Integer.parseInt(value(row, rawColumns, "body_frames_per_message")));
             assertEquals(messages, Integer.parseInt(value(row, rawColumns, "validated_messages")));
             long totalBodyBytes = (long) bodyBytes * messages;
@@ -213,14 +232,19 @@ class OutboundSendPathTest {
                         Long.parseLong(value(row, rawColumns, "file_region_transferred_bytes")));
             }
 
-            List<Long> configurationSamples = samplesByConfiguration.get(path + "|" + bodyBytes + "|" + frameMax);
+            List<Long> configurationSamples = samplesByConfiguration.get(
+                    path + "|" + bodyBytes + "|" + sourceFrameMax + "|" + frameMax);
             assertEquals(messages, configurationSamples.size());
             LatencyStatistics statistics = LatencyStatistics.of(
                     configurationSamples.stream().mapToLong(Long::longValue).toArray());
             assertEquals(path, value(aggregate, summaryColumns, "path"));
             assertEquals(bodyBytes, Integer.parseInt(value(aggregate, summaryColumns, "body_bytes")));
+            assertEquals(sourceFrameMax,
+                    Integer.parseInt(value(aggregate, summaryColumns, "source_frame_max")));
             assertEquals(frameMax, Integer.parseInt(value(aggregate, summaryColumns, "frame_max")));
             assertEquals(messages, Integer.parseInt(value(aggregate, summaryColumns, "messages_total")));
+            assertEquals(expectedWindow,
+                    Integer.parseInt(value(aggregate, summaryColumns, "window_messages")));
             assertEquals(Double.parseDouble(value(row, rawColumns, "throughput_mib_s")),
                     Double.parseDouble(value(aggregate, summaryColumns, "throughput_mib_s_median")), 0.001);
             assertEquals(statistics.p50Ms(),
@@ -236,6 +260,12 @@ class OutboundSendPathTest {
         }
         String stdout = Files.readString(output.resolve("summary.txt"));
         assertTrue(stdout.contains("all_configurations_completed=true"));
+        assertTrue(stdout.contains("expected_round_rows=8"));
+        assertTrue(stdout.contains("observed_round_rows=8"));
+        assertTrue(stdout.contains("expected_summary_rows=8"));
+        assertTrue(stdout.contains("observed_summary_rows=8"));
+        assertTrue(stdout.contains("expected_validated_messages=16384"));
+        assertTrue(stdout.contains("observed_validated_messages=16384"));
         assertFalse(Files.exists(data), "temporary benchmark data must be cleaned");
     }
 

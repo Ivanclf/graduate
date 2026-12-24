@@ -49,6 +49,7 @@ final class SharedFileRegion extends AbstractReferenceCounted implements FileReg
     }
 
     @Override
+    @SuppressWarnings("deprecation")
     public long transfered() {
         return transferred;
     }

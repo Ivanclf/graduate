@@ -20,7 +20,6 @@ import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.ServerChannel;
 import io.netty.channel.SimpleChannelInboundHandler;
-import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.epoll.EpollServerSocketChannel;
@@ -62,6 +61,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Stream;
+import java.util.jar.JarFile;
 
 /**
  * T10 outbound copy-overhead ablation over real loopback TCP.
@@ -83,12 +83,12 @@ import java.util.stream.Stream;
  */
 public final class SendPathBenchmark {
 
-    static final int DEFAULT_ROUNDS = 5;
+    static final int DEFAULT_ROUNDS = 7;
     static final int WARMUP_RUNS_PER_CONFIGURATION_PATH = 1;
     static final int SOURCE_FRAME_MAX = 65_536;
     static final int FRAME_CHANNEL = 1;
-    static final int WRITE_BUFFER_LOW = 4 * 1024 * 1024;
-    static final int WRITE_BUFFER_HIGH = 8 * 1024 * 1024;
+    static final int WINDOW_TARGET_BYTES = 32 * 1024 * 1024;
+    static final int WINDOW_MAX_MESSAGES = 256;
     static final long TRIAL_TIMEOUT_SECONDS = 120;
 
     static final List<PayloadCase> DEFAULT_PAYLOAD_CASES = List.of(
@@ -98,12 +98,14 @@ public final class SendPathBenchmark {
             new PayloadCase(4_194_304, 32, SOURCE_FRAME_MAX));
     static final List<Integer> DEFAULT_FRAME_MAXES = List.of(8_192, 65_536, 131_072);
 
-    private static final String RAW_HEADER = "path,body_bytes,frame_max,round,messages,"
-            + "body_frames_per_message,elapsed_ns,throughput_mib_s,throughput_msg_s,mean_ms,p50_ms,"
+    private static final String RAW_HEADER = "path,body_bytes,source_frame_max,frame_max,round,"
+            + "messages,window_messages,body_frames_per_message,elapsed_ns,throughput_mib_s,"
+            + "throughput_msg_s,mean_ms,p50_ms,"
             + "p95_ms,p99_ms,max_ms,process_cpu_ns,process_cpu_ms_per_mib,server_thread_cpu_ns,"
             + "server_thread_cpu_ms_per_mib,cpu_cores_used,copy_body_bytes,file_region_count,"
             + "file_region_bytes,file_region_transferred_bytes,validated_messages";
-    private static final String SUMMARY_HEADER = "path,body_bytes,frame_max,rounds,messages_total,"
+    private static final String SUMMARY_HEADER = "path,body_bytes,source_frame_max,frame_max,rounds,"
+            + "messages_total,window_messages,"
             + "throughput_mib_s_median,throughput_mib_s_min,throughput_mib_s_max,"
             + "process_cpu_ms_per_mib_median,process_cpu_ms_per_mib_min,process_cpu_ms_per_mib_max,"
             + "server_thread_cpu_ms_per_mib_median,server_thread_cpu_ms_per_mib_min,"
@@ -111,7 +113,8 @@ public final class SendPathBenchmark {
             + "p99_ms_pooled,round_p99_ms_min,round_p99_ms_max,body_frames_per_message,"
             + "copy_body_bytes_total,file_region_count_total,file_region_bytes_total,"
             + "file_region_transferred_bytes_total,validated_messages_total";
-    private static final String SAMPLE_HEADER = "path,body_bytes,frame_max,round,message_index,latency_ns";
+    private static final String SAMPLE_HEADER = "path,body_bytes,source_frame_max,frame_max,round,"
+            + "message_index,latency_ns";
 
     private SendPathBenchmark() {
     }
@@ -120,11 +123,19 @@ public final class SendPathBenchmark {
         Options options = Options.parse(args);
         if (options.help) {
             System.out.println("Usage: SendPathBenchmark --output DIR --data DIR --label LABEL "
-                    + "--run-id ID [--rounds N]");
+                    + "--run-id ID [--rounds N] [--allow-dirty]");
             System.out.println("Default payload cases (bodyBytes x messages, sourceFrameMax="
                     + SOURCE_FRAME_MAX + "): " + DEFAULT_PAYLOAD_CASES);
             System.out.println("Default frame-max values: " + DEFAULT_FRAME_MAXES);
             return;
+        }
+        String status = gitOutput("status", "--porcelain", "--untracked-files=all");
+        if (status == null) {
+            throw new IllegalStateException("cannot verify the Git working tree before benchmarking");
+        }
+        if (!status.isEmpty() && !options.allowDirty) {
+            throw new IllegalStateException("refusing non-clean benchmark provenance; commit the "
+                    + "tracked inputs or pass --allow-dirty for an exploratory run");
         }
         String runId = options.runId == null ? UUID.randomUUID().toString() : options.runId;
         runMatrix(options.outputDirectory, options.dataDirectory, options.label, options.rounds,
@@ -161,6 +172,16 @@ public final class SendPathBenchmark {
             }
         }
         Files.createDirectories(outputDirectory);
+        int expectedRoundRows = Math.multiplyExact(
+                Math.multiplyExact(payloadCases.size(), frameMaxes.size()),
+                Math.multiplyExact(SendPath.values().length, rounds));
+        int expectedSummaryRows = Math.multiplyExact(
+                Math.multiplyExact(payloadCases.size(), frameMaxes.size()), SendPath.values().length);
+        long expectedValidatedMessages = 0;
+        for (PayloadCase payload : payloadCases) {
+            expectedValidatedMessages = Math.addExact(expectedValidatedMessages,
+                    (long) payload.messages() * frameMaxes.size() * SendPath.values().length * rounds);
+        }
         boolean rootExisted = Files.exists(dataDirectory);
         Files.createDirectories(dataDirectory);
         String prefix = "t10-" + label.replaceAll("[^A-Za-z0-9_-]", "_") + "-";
@@ -194,10 +215,12 @@ public final class SendPathBenchmark {
                                 records.add(record);
                                 writeSamples(samples, record);
                                 System.out.printf(Locale.ROOT,
-                                        "ROUND path=%s bodyBytes=%d frameMax=%d round=%d messages=%d "
+                                        "ROUND path=%s bodyBytes=%d sourceFrameMax=%d frameMax=%d "
+                                                + "round=%d messages=%d windowMessages=%d "
                                                 + "throughputMiB/s=%.2f p99Ms=%.4f cpuMs/MiB=%.3f%n",
-                                        record.path.wireName, record.bodyBytes, record.frameMax,
-                                        record.round, record.messages, record.throughputMibS,
+                                        record.path.wireName, record.bodyBytes, record.sourceFrameMax,
+                                        record.frameMax, record.round, record.messages,
+                                        record.windowMessages, record.throughputMibS,
                                         record.statistics.p99Ms(), record.processCpuMsPerMib);
                             }
                         }
@@ -206,20 +229,44 @@ public final class SendPathBenchmark {
                 }
             }
 
+            if (records.size() != expectedRoundRows) {
+                throw new IllegalStateException("completed " + records.size()
+                        + " measured rows, expected " + expectedRoundRows);
+            }
+            List<String> summaryLines = summaryRows(records, rounds);
+            if (summaryLines.size() - 1 != expectedSummaryRows) {
+                throw new IllegalStateException("wrote " + (summaryLines.size() - 1)
+                        + " summary rows, expected " + expectedSummaryRows);
+            }
+            long observedValidatedMessages = 0;
+            for (RoundRecord record : records) {
+                observedValidatedMessages = Math.addExact(observedValidatedMessages,
+                        record.validatedMessages);
+            }
+            if (observedValidatedMessages != expectedValidatedMessages) {
+                throw new IllegalStateException("validated " + observedValidatedMessages
+                        + " messages, expected " + expectedValidatedMessages);
+            }
             List<String> rawLines = new ArrayList<>();
             rawLines.add(RAW_HEADER);
             for (RoundRecord record : records) {
                 rawLines.add(record.rawRow());
             }
             Files.write(outputDirectory.resolve("raw-rounds.csv"), rawLines, StandardCharsets.UTF_8);
-            Files.write(outputDirectory.resolve("summary.csv"), summaryRows(records), StandardCharsets.UTF_8);
+            Files.write(outputDirectory.resolve("summary.csv"), summaryLines, StandardCharsets.UTF_8);
             Files.writeString(outputDirectory.resolve("metadata.txt"),
                     metadata(label, runId, rounds, payloadCases, frameMaxes, harness), StandardCharsets.UTF_8);
             String summary = "run_id=" + runId + System.lineSeparator()
                     + "label=" + label + System.lineSeparator()
                     + "rounds=" + rounds + System.lineSeparator()
                     + "all_configurations_completed=true" + System.lineSeparator()
-                    + "measured_round_rows=" + records.size() + System.lineSeparator();
+                    + "expected_round_rows=" + expectedRoundRows + System.lineSeparator()
+                    + "observed_round_rows=" + records.size() + System.lineSeparator()
+                    + "expected_summary_rows=" + expectedSummaryRows + System.lineSeparator()
+                    + "observed_summary_rows=" + (summaryLines.size() - 1) + System.lineSeparator()
+                    + "expected_validated_messages=" + expectedValidatedMessages + System.lineSeparator()
+                    + "observed_validated_messages=" + observedValidatedMessages
+                    + System.lineSeparator();
             Files.writeString(outputDirectory.resolve("summary.txt"), summary, StandardCharsets.UTF_8);
             System.out.println("T10_COMPLETE " + summary.replace(System.lineSeparator(), " "));
             System.out.print(Files.readString(outputDirectory.resolve("summary.csv"), StandardCharsets.UTF_8));
@@ -236,6 +283,7 @@ public final class SendPathBenchmark {
         for (int i = 0; i < record.latenciesNs.length; i++) {
             batch.append(record.path.wireName).append(',')
                     .append(record.bodyBytes).append(',')
+                    .append(record.sourceFrameMax).append(',')
                     .append(record.frameMax).append(',')
                     .append(record.round).append(',')
                     .append(i).append(',')
@@ -248,16 +296,21 @@ public final class SendPathBenchmark {
         writer.write(batch.toString());
     }
 
-    private static List<String> summaryRows(List<RoundRecord> records) {
+    private static List<String> summaryRows(List<RoundRecord> records, int expectedRounds) {
         Map<GroupKey, List<RoundRecord>> groups = new LinkedHashMap<>();
         for (RoundRecord record : records) {
-            groups.computeIfAbsent(new GroupKey(record.path, record.bodyBytes, record.frameMax),
+            groups.computeIfAbsent(new GroupKey(record.path, record.bodyBytes,
+                            record.sourceFrameMax, record.frameMax),
                     ignored -> new ArrayList<>()).add(record);
         }
         List<String> lines = new ArrayList<>();
         lines.add(SUMMARY_HEADER);
         for (Map.Entry<GroupKey, List<RoundRecord>> entry : groups.entrySet()) {
             List<RoundRecord> group = entry.getValue();
+            if (group.size() != expectedRounds) {
+                throw new IllegalStateException("configuration " + entry.getKey() + " has "
+                        + group.size() + " measured rounds, expected " + expectedRounds);
+            }
             double[] throughput = new double[group.size()];
             double[] cpu = new double[group.size()];
             double[] serverCpu = new double[group.size()];
@@ -296,9 +349,11 @@ public final class SendPathBenchmark {
             String[] fields = {
                     first.path.wireName,
                     Integer.toString(first.bodyBytes),
+                    Integer.toString(first.sourceFrameMax),
                     Integer.toString(first.frameMax),
                     Integer.toString(group.size()),
                     Long.toString(messagesTotal),
+                    Integer.toString(first.windowMessages),
                     decimal(median(throughput), 3),
                     decimal(throughput[0], 3),
                     decimal(throughput[throughput.length - 1], 3),
@@ -335,6 +390,15 @@ public final class SendPathBenchmark {
         return String.format(Locale.ROOT, "%." + digits + "f", value);
     }
 
+    static int windowMessages(int bodyBytes, int totalMessages) {
+        if (bodyBytes < 1 || totalMessages < 1) {
+            throw new IllegalArgumentException("bodyBytes and totalMessages must be positive");
+        }
+        long byBytes = WINDOW_TARGET_BYTES / bodyBytes;
+        long wanted = Math.min(WINDOW_MAX_MESSAGES, Math.max(1L, byBytes));
+        return (int) Math.min(totalMessages, wanted);
+    }
+
     private static String metadata(String label, String runId, int rounds,
                                    List<PayloadCase> payloadCases, List<Integer> frameMaxes,
                                    Harness harness) {
@@ -351,6 +415,8 @@ public final class SendPathBenchmark {
                 "java.version=" + System.getProperty("java.version"),
                 "java.vendor=" + System.getProperty("java.vendor"),
                 "availableProcessors=" + Runtime.getRuntime().availableProcessors(),
+                "maxHeapBytes=" + Runtime.getRuntime().maxMemory(),
+                "heap_quiescence=System.gc requested plus 25 ms pause before each warmup or measured trial, outside the timed window",
                 "transport=" + harness.transportName,
                 "rounds=" + rounds,
                 "warmup_runs_per_path_and_configuration=" + WARMUP_RUNS_PER_CONFIGURATION_PATH,
@@ -359,24 +425,28 @@ public final class SendPathBenchmark {
                 "messages_per_configuration=" + payloadCases.stream().map(PayloadCase::messages).toList(),
                 "frame_maxes=" + frameMaxes,
                 "frame_overhead_bytes=" + AmqpConstants.FRAME_OVERHEAD,
-                "source_frame_max=" + SOURCE_FRAME_MAX,
-                "write_buffer_watermark_low_bytes=" + WRITE_BUFFER_LOW,
-                "write_buffer_watermark_high_bytes=" + WRITE_BUFFER_HIGH,
+                "source_frame_maxes=" + payloadCases.stream().map(PayloadCase::sourceFrameMax)
+                        .distinct().toList(),
                 "spool_layout=16-byte arbitrary prefix, then source HEADER and BODY wire frames at source_frame_max; body slices skip all embedded source wire headers and frame-end octets",
                 "body_frames_per_message=ceil(body_bytes/(frame_max-8)); one content HEADER frame precedes BODY frames in both paths",
                 "copy_path=real AmqpFrame plus AmqpFrameEncoder; per-frame fragment copy, AmqpFrame defensive payload copy and encoder output copy",
                 "file_region_path=HEADER frame through AmqpFrameEncoder; rewritten 8-byte BODY frame headers and frame-end in small ByteBufs; BODY payload only via SharedFileRegion over one read-only FileChannel; supports split and cross-source-frame coalescing",
                 "flush_policy=one flush after all frames of one message in both paths; production broker currently flushes each frame, so this deliberately isolates framing copy overhead",
-                "backpressure=server sends while Netty channel.isWritable(); one message may cross high watermark; resumes on channelWritabilityChanged",
-                "latency=server before first write of a message to client complete byte validation of that message; streaming, bounded Netty outbound buffer, nearest-rank pooled percentiles",
+                "flow_control=fixed in-flight message window; server sends one window then waits for a one-byte client permit after each validated window; window_messages=min(total_messages,max(1,min(256,floor(33554432/body_bytes))))",
+                "latency=server before first write of a message to client complete byte validation of that message; streaming with the fixed in-flight window; nearest-rank pooled percentiles",
                 "throughput=validated BODY bytes divided by elapsed_ns from first send start to final client completion; MiB=1048576 bytes",
                 "process_cpu_scope=whole benchmark JVM: server and client event loops, allocation and GC/JIT during the timed window; process CPU time delta",
                 "server_thread_cpu_scope=server event-loop thread CPU time delta over the timed window; excludes client and GC threads",
+                "cpu_clock_note=OS process and thread CPU clocks are tick-quantized (observed 15.625 ms on the Windows host); raw ns deltas are retained, every measured trial must have positive process and server-thread CPU deltas, and summary medians use multiple rounds",
+                "claim_scope=net cost of complete benchmark paths, including path-specific framing work and the common client decode/validation; not an isolated memcpy coefficient and not a production-broker result",
                 "process_cpu_available=" + (harness.processCpuAvailable ? "true" : "false"),
                 "gitCommit=" + (gitCommit == null ? "unavailable" : gitCommit),
                 "gitTrackedDirty=" + (gitTrackedStatus == null ? "unavailable" : !gitTrackedStatus.isEmpty()),
                 "gitWorkingTreeDirty=" + (gitWorkingTreeStatus == null ? "unavailable"
                         : !gitWorkingTreeStatus.isEmpty()),
+                "runtimeArtifactKind=" + runtimeArtifactKind(),
+                "runtimeArtifactLocation=" + runtimeArtifactPath(),
+                "runtimeArtifactSha256=" + runtimeArtifactSha256(),
                 "benchmarkClassSha256=" + classSha256(SendPathBenchmark.class),
                 "benchmarkClassSha256Scope=SendPathBenchmark.class only; full binding is gitCommit plus gitWorkingTreeDirty",
                 "fileBackedMessageClassSha256=" + classSha256(FileBackedMessage.class),
@@ -406,6 +476,86 @@ public final class SendPathBenchmark {
         } catch (IOException unavailable) {
             return null;
         }
+    }
+
+    private static String runtimeArtifactKind() {
+        Path artifact = runtimeArtifactPath();
+        if (artifact != null && Files.isRegularFile(artifact)) {
+            return "jar";
+        }
+        if (artifact != null && Files.isDirectory(artifact)) {
+            return "classes-directory";
+        }
+        return "unknown";
+    }
+
+    /**
+     * The official runner launches the Spring Boot jar explicitly, so prefer that single
+     * classpath entry when it contains the benchmark. Surefire/IDE directories use the
+     * actual class CodeSource location instead.
+     */
+    private static Path runtimeArtifactPath() {
+        String classpath = System.getProperty("java.class.path", "");
+        String[] entries = classpath.isEmpty() ? new String[0]
+                : classpath.split(java.util.regex.Pattern.quote(System.getProperty("path.separator")));
+        if (entries.length == 1) {
+            Path candidate = Path.of(entries[0]).toAbsolutePath().normalize();
+            if (Files.isRegularFile(candidate) && candidate.getFileName().toString().endsWith(".jar")) {
+                try (JarFile jar = new JarFile(candidate.toFile())) {
+                    if (jar.getEntry("BOOT-INF/classes/com/project/mq/benchmark/SendPathBenchmark.class") != null) {
+                        return candidate;
+                    }
+                } catch (IOException ignored) {
+                    // Fall back to the CodeSource location of the loaded class.
+                }
+            }
+        }
+        try {
+            return Path.of(SendPathBenchmark.class.getProtectionDomain()
+                    .getCodeSource().getLocation().toURI());
+        } catch (Exception unavailable) {
+            return null;
+        }
+    }
+
+    /**
+     * Hashes the jar actually launched from, or the complete compiled class tree when
+     * tests call the benchmark directly. This closes the nested-class gap of hashing only
+     * the outer class resource.
+     */
+    private static String runtimeArtifactSha256() {
+        try {
+            Path artifact = runtimeArtifactPath();
+            if (artifact == null) {
+                return "unavailable";
+            }
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            if (Files.isRegularFile(artifact)) {
+                try (InputStream input = Files.newInputStream(artifact)) {
+                    byte[] buffer = new byte[64 * 1024];
+                    for (int read; (read = input.read(buffer)) >= 0; ) {
+                        digest.update(buffer, 0, read);
+                    }
+                }
+                return HexFormat.of().formatHex(digest.digest());
+            }
+            if (Files.isDirectory(artifact)) {
+                try (Stream<Path> paths = Files.walk(artifact)) {
+                    for (Path file : paths.filter(Files::isRegularFile)
+                            .filter(path -> path.toString().endsWith(".class"))
+                            .sorted().toList()) {
+                        digest.update(artifact.relativize(file).toString()
+                                .replace('\\', '/').getBytes(StandardCharsets.UTF_8));
+                        digest.update((byte) 0);
+                        digest.update(Files.readAllBytes(file));
+                    }
+                }
+                return HexFormat.of().formatHex(digest.digest());
+            }
+        } catch (Exception unavailable) {
+            // Reported explicitly below rather than using a valid-looking stale hash.
+        }
+        return "unavailable";
     }
 
     private static String classSha256(Class<?> type) {
@@ -456,15 +606,17 @@ public final class SendPathBenchmark {
         }
     }
 
-    private record GroupKey(SendPath path, int bodyBytes, int frameMax) {
+    private record GroupKey(SendPath path, int bodyBytes, int sourceFrameMax, int frameMax) {
     }
 
     private static final class RoundRecord {
         private final SendPath path;
         private final int bodyBytes;
+        private final int sourceFrameMax;
         private final int frameMax;
         private final int round;
         private final int messages;
+        private final int windowMessages;
         private final int bodyFramesPerMessage;
         private final long elapsedNs;
         private final double throughputMibS;
@@ -486,9 +638,11 @@ public final class SendPathBenchmark {
                             int messages, int bodyFramesPerMessage, TrialOutcome outcome) {
             this.path = path;
             this.bodyBytes = message.bodyBytes();
+            this.sourceFrameMax = message.sourceFrameMax();
             this.frameMax = frameMax;
             this.round = round;
             this.messages = messages;
+            this.windowMessages = windowMessages(bodyBytes, messages);
             this.bodyFramesPerMessage = bodyFramesPerMessage;
             this.elapsedNs = outcome.elapsedNs;
             long totalBodyBytes = (long) bodyBytes * messages;
@@ -513,9 +667,11 @@ public final class SendPathBenchmark {
             String[] fields = {
                     path.wireName,
                     Integer.toString(bodyBytes),
+                    Integer.toString(sourceFrameMax),
                     Integer.toString(frameMax),
                     Integer.toString(round),
                     Integer.toString(messages),
+                    Integer.toString(windowMessages),
                     Integer.toString(bodyFramesPerMessage),
                     Long.toString(elapsedNs),
                     decimal(throughputMibS, 3),
@@ -567,18 +723,30 @@ public final class SendPathBenchmark {
             serverChannelClass = epoll ? EpollServerSocketChannel.class : NioServerSocketChannel.class;
             clientChannelClass = epoll ? EpollSocketChannel.class : NioSocketChannel.class;
             processCpuAvailable = processCpuNanos() >= 0;
+            if (!processCpuAvailable) {
+                throw new IllegalStateException("process CPU time is unavailable on this JVM");
+            }
+            if (!THREADS.isThreadCpuTimeSupported() || !THREADS.isThreadCpuTimeEnabled()) {
+                throw new IllegalStateException("per-thread CPU time is unavailable on this JVM");
+            }
         }
 
         private RoundRecord runTrial(SendPath path, FileBackedMessage message, int frameMax,
                                      int messages, int round) throws Exception {
+            // Garbage from the previous path/trial must not be charged to this timed window.
+            // This is deliberately outside all measurements and is not a GC guarantee.
+            System.gc();
+            Thread.sleep(25);
             List<FileBackedMessage.BodyFramePlan> plans = message.planBodyFrames(frameMax);
             int bodyFrames = plans.size();
+            int windowMessages = windowMessages(message.bodyBytes(), messages);
             RegionStats regionStats = new RegionStats();
             AtomicLongArray sendStartedNanos = new AtomicLongArray(messages);
             Receiver receiver = new Receiver(message.headerPayload(), message.body(), messages,
-                    sendStartedNanos);
+                    windowMessages, sendStartedNanos);
             Sender sender = new Sender(path, message, frameMax, messages, plans, regionStats,
-                    sendStartedNanos);
+                    windowMessages, sendStartedNanos);
+            receiver.attachSender(sender);
 
             Channel listening = null;
             Channel serverChild = null;
@@ -593,8 +761,6 @@ public final class SendPathBenchmark {
                         .group(serverGroup)
                         .channel(serverChannelClass)
                         .childOption(ChannelOption.TCP_NODELAY, true)
-                        .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK,
-                                new WriteBufferWaterMark(WRITE_BUFFER_LOW, WRITE_BUFFER_HIGH))
                         .childHandler(new ChannelInitializer<SocketChannel>() {
                             @Override
                             protected void initChannel(SocketChannel channel) {
@@ -657,14 +823,17 @@ public final class SendPathBenchmark {
                 if (elapsed <= 0) {
                     throw new AssertionError("nonpositive elapsed time: " + elapsed);
                 }
-                long processCpu = configuredSender.processCpuStartNs >= 0 && receiver.processCpuEndNs >= 0
-                        ? receiver.processCpuEndNs - configuredSender.processCpuStartNs : 0L;
-                long serverCpu = configuredSender.serverThreadCpuStartNs >= 0
-                        ? THREADS.getThreadCpuTime(configuredSender.serverThreadId)
-                        - configuredSender.serverThreadCpuStartNs : 0L;
+                long processCpu = receiver.processCpuEndNs - configuredSender.processCpuStartNs;
+                long serverCpu = receiver.serverThreadCpuEndNs - configuredSender.serverThreadCpuStartNs;
                 if (processCpu < 0 || serverCpu < 0) {
                     throw new AssertionError("negative CPU clock delta: process=" + processCpu
                             + " server=" + serverCpu);
+                }
+                if (round > 0 && (processCpu == 0 || serverCpu == 0)) {
+                    throw new AssertionError("measured trial has a zero CPU delta (clock-resolution "
+                            + "or instrumentation failure): process=" + processCpu
+                            + " server=" + serverCpu + "; path=" + path + " body="
+                            + message.bodyBytes() + " frameMax=" + frameMax);
                 }
                 long expectedBody = (long) message.bodyBytes() * messages;
                 if (path == SendPath.COPY && (regionStats.created.get() != 0
@@ -745,6 +914,7 @@ public final class SendPathBenchmark {
         private final FileBackedMessage message;
         private final int frameMax;
         private final int totalMessages;
+        private final int windowMessages;
         private final List<FileBackedMessage.BodyFramePlan> plans;
         private final RegionStats regionStats;
         private final AtomicLongArray sendStartedNanos;
@@ -758,6 +928,7 @@ public final class SendPathBenchmark {
         private boolean pumping;
         private boolean completionAttached;
         private int sent;
+        private long allowedThrough;
         private volatile long startNanos;
         private volatile long processCpuStartNs;
         private volatile long serverThreadCpuStartNs;
@@ -766,14 +937,16 @@ public final class SendPathBenchmark {
 
         private Sender(SendPath path, FileBackedMessage message, int frameMax, int totalMessages,
                        List<FileBackedMessage.BodyFramePlan> plans, RegionStats regionStats,
-                       AtomicLongArray sendStartedNanos) {
+                       int windowMessages, AtomicLongArray sendStartedNanos) {
             this.path = path;
             this.message = message;
             this.frameMax = frameMax;
             this.totalMessages = totalMessages;
+            this.windowMessages = windowMessages;
             this.plans = plans;
             this.regionStats = regionStats;
             this.sendStartedNanos = sendStartedNanos;
+            this.allowedThrough = Math.min(totalMessages, windowMessages);
         }
 
         private Sender withSource(java.nio.channels.FileChannel source) {
@@ -789,11 +962,21 @@ public final class SendPathBenchmark {
         }
 
         @Override
-        public void channelWritabilityChanged(ChannelHandlerContext context) {
-            if (context.channel().isWritable()) {
-                pump();
+        public void channelRead(ChannelHandlerContext context, Object message) {
+            if (message instanceof ByteBuf permits) {
+                try {
+                    int count = permits.readableBytes();
+                    if (count > 0) {
+                        allowedThrough = Math.min(totalMessages,
+                                allowedThrough + (long) count * windowMessages);
+                        pump();
+                    }
+                } finally {
+                    permits.release();
+                }
+            } else {
+                context.fireChannelRead(message);
             }
-            context.fireChannelWritabilityChanged();
         }
 
         @Override
@@ -840,7 +1023,7 @@ public final class SendPathBenchmark {
             try {
                 Channel channel = context.channel();
                 ChannelFuture lastFuture = null;
-                while (sent < totalMessages && channel.isWritable()) {
+                while (sent < allowedThrough) {
                     int index = sent;
                     sendStartedNanos.set(index, System.nanoTime());
                     lastFuture = sendMessage();
@@ -923,30 +1106,42 @@ public final class SendPathBenchmark {
             writesDone.countDown();
             context.close();
         }
+
+        private long threadCpuTimeNanos() {
+            return Harness.THREADS.getThreadCpuTime(serverThreadId);
+        }
     }
 
     private static final class Receiver extends SimpleChannelInboundHandler<AmqpFrame> {
         private final byte[] expectedHeader;
         private final byte[] expectedBody;
         private final int totalMessages;
+        private final int windowMessages;
         private final AtomicLongArray sendStartedNanos;
         private final CountDownLatch done = new CountDownLatch(1);
         private final long[] latenciesNs;
         private volatile Throwable failure;
         private volatile long endNanos;
         private volatile long processCpuEndNs;
+        private volatile long serverThreadCpuEndNs;
         private volatile int validatedMessages;
+        private volatile Sender sender;
         private int messageIndex;
         private int bodyReceived;
         private boolean inMessage;
 
         private Receiver(byte[] expectedHeader, byte[] expectedBody, int totalMessages,
-                         AtomicLongArray sendStartedNanos) {
+                         int windowMessages, AtomicLongArray sendStartedNanos) {
             this.expectedHeader = expectedHeader;
             this.expectedBody = expectedBody;
             this.totalMessages = totalMessages;
+            this.windowMessages = windowMessages;
             this.sendStartedNanos = sendStartedNanos;
             this.latenciesNs = new long[totalMessages];
+        }
+
+        private void attachSender(Sender sender) {
+            this.sender = sender;
         }
 
         @Override
@@ -972,6 +1167,9 @@ public final class SendPathBenchmark {
                     }
                     inMessage = true;
                     bodyReceived = 0;
+                    if (expectedBody.length == 0) {
+                        completedMessage(context);
+                    }
                 } else if (frame.type() == AmqpFrameType.BODY) {
                     if (!inMessage) {
                         throw new AssertionError("BODY arrived without its HEADER");
@@ -989,7 +1187,7 @@ public final class SendPathBenchmark {
                     }
                     bodyReceived += payload.length;
                     if (bodyReceived == expectedBody.length) {
-                        completedMessage();
+                        completedMessage(context);
                     }
                 } else {
                     throw new AssertionError("unexpected frame type " + frame.type());
@@ -999,7 +1197,7 @@ public final class SendPathBenchmark {
             }
         }
 
-        private void completedMessage() {
+        private void completedMessage(ChannelHandlerContext context) {
             long now = System.nanoTime();
             long sentAt = sendStartedNanos.get(messageIndex);
             if (sentAt == 0L) {
@@ -1010,9 +1208,15 @@ public final class SendPathBenchmark {
             messageIndex++;
             bodyReceived = 0;
             inMessage = false;
+            if (messageIndex < totalMessages && messageIndex % windowMessages == 0) {
+                ByteBuf permit = context.alloc().buffer(1);
+                permit.writeByte(1);
+                context.writeAndFlush(permit);
+            }
             if (messageIndex == totalMessages) {
                 endNanos = now;
                 processCpuEndNs = processCpuNanos();
+                serverThreadCpuEndNs = sender.threadCpuTimeNanos();
                 done.countDown();
             }
         }
@@ -1044,6 +1248,7 @@ public final class SendPathBenchmark {
         private String runId;
         private int rounds = DEFAULT_ROUNDS;
         private boolean help;
+        private boolean allowDirty;
 
         private static Options parse(String[] args) {
             Options options = new Options();
@@ -1055,6 +1260,7 @@ public final class SendPathBenchmark {
                     case "--label" -> options.label = value(args, ++i, argument);
                     case "--run-id" -> options.runId = value(args, ++i, argument);
                     case "--rounds" -> options.rounds = Integer.parseInt(value(args, ++i, argument));
+                    case "--allow-dirty" -> options.allowDirty = true;
                     case "--help", "-h" -> options.help = true;
                     default -> throw new IllegalArgumentException("unknown option: " + argument);
                 }

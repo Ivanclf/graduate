@@ -64,13 +64,15 @@ final class FileBackedMessage {
     }
 
     private final Path file;
+    private final int sourceFrameMax;
     private final byte[] headerPayload;
     private final byte[] body;
     private final List<PayloadSlice> bodySlices;
 
-    private FileBackedMessage(Path file, byte[] headerPayload, byte[] body,
+    private FileBackedMessage(Path file, int sourceFrameMax, byte[] headerPayload, byte[] body,
                               List<PayloadSlice> bodySlices) {
         this.file = Objects.requireNonNull(file, "file");
+        this.sourceFrameMax = sourceFrameMax;
         this.headerPayload = Objects.requireNonNull(headerPayload, "headerPayload");
         this.body = Objects.requireNonNull(body, "body");
         this.bodySlices = List.copyOf(bodySlices);
@@ -115,11 +117,15 @@ final class FileBackedMessage {
                 offset += length;
             }
         }
-        return new FileBackedMessage(file, header, body, slices);
+        return new FileBackedMessage(file, sourceFrameMax, header, body, slices);
     }
 
     Path file() {
         return file;
+    }
+
+    int sourceFrameMax() {
+        return sourceFrameMax;
     }
 
     byte[] headerPayload() {
