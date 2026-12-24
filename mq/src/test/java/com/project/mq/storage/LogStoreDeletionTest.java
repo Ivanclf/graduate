@@ -187,6 +187,77 @@ class LogStoreDeletionTest {
         }
     }
 
+    @Test
+    void aNonRegularDeletionMarkerNeverAuthorizesDeletingTheOldGeneration() throws Exception {
+        for (boolean nonEmpty : new boolean[]{false, true}) {
+            String suffix = nonEmpty ? "nonempty" : "empty";
+            Path root = tempDir.resolve("nonregular-marker-" + suffix);
+            Path directory;
+            try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+                QueueLog old = store.openQueue("orders");
+                old.append(message(9));
+                old.forceData();
+                directory = store.queueDirectory("orders");
+            }
+
+            Path data = directory.resolve("00000000000000000000.log");
+            Path index = directory.resolve("00000000000000000000.index");
+            byte[] dataBefore = Files.readAllBytes(data);
+            byte[] indexBefore = Files.readAllBytes(index);
+            Path marker = directory.resolve(".deleting");
+            Files.createDirectory(marker);
+            Path sentinel = marker.resolve("sentinel");
+            if (nonEmpty) {
+                Files.writeString(sentinel, "keep");
+            }
+
+            try (LogStore reopened = new LogStore(root, LogConfig.defaults())) {
+                CorruptedLogException failure = assertThrows(CorruptedLogException.class,
+                        () -> reopened.openQueue("orders"),
+                        "a directory named .deleting is not a committed deletion marker");
+                assertTrue(failure.getMessage().contains("deletion marker"), failure.getMessage());
+            }
+
+            assertArrayEquals(dataBefore, Files.readAllBytes(data),
+                    "rejecting a non-regular marker must not delete the old data");
+            assertArrayEquals(indexBefore, Files.readAllBytes(index));
+            assertTrue(Files.isDirectory(marker), "the invalid marker itself must be preserved");
+            assertEquals(nonEmpty, Files.exists(sentinel),
+                    "nothing inside the invalid marker directory may be removed");
+            if (nonEmpty) {
+                assertEquals("keep", Files.readString(sentinel));
+            }
+        }
+    }
+
+    @Test
+    void deletingAnUnopenedQueueRefusesANonRegularMarkerWithoutRemovingFiles() throws Exception {
+        Path root = tempDir.resolve("delete-with-nonregular-marker");
+        Path directory;
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            QueueLog old = store.openQueue("orders");
+            old.append(message(10));
+            old.forceData();
+            directory = store.queueDirectory("orders");
+        }
+        Path data = directory.resolve("00000000000000000000.log");
+        byte[] dataBefore = Files.readAllBytes(data);
+        Path marker = directory.resolve(".deleting");
+        Files.createDirectory(marker);
+        Files.writeString(marker.resolve("sentinel"), "still here");
+
+        try (LogStore reopened = new LogStore(root, LogConfig.defaults())) {
+            CorruptedLogException failure = assertThrows(CorruptedLogException.class,
+                    () -> reopened.deleteQueue("orders"));
+            assertTrue(failure.getMessage().contains("deletion marker"), failure.getMessage());
+        }
+
+        assertArrayEquals(dataBefore, Files.readAllBytes(data),
+                "an unopened queue with a non-regular marker must not be cleaned through");
+        assertTrue(Files.isDirectory(marker));
+        assertEquals("still here", Files.readString(marker.resolve("sentinel")));
+    }
+
     private static MessageContent message(int seed) {
         byte[] body = new byte[64];
         java.util.Arrays.fill(body, (byte) seed);

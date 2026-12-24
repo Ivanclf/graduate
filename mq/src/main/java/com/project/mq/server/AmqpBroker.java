@@ -61,8 +61,11 @@ import java.util.UUID;
  * durable queue with a persistent message (delivery-mode 2) appends the original content
  * HEADER and BODY frames before the message becomes ready in memory. With storage enabled,
  * persistent inbound content is captured (its destination can change until completion)
- * under a connection-scoped budget covering frame bytes and object overhead. Queue metadata,
- * acknowledgement state and recovered delivery are not yet restored here (T07/T08).</p>
+ * under a connection-scoped budget covering frame bytes and object overhead. T07 associates
+ * each logged message with its queue-local sequence and forwards terminal consumer
+ * settlements, no-ack deliveries and purge removals to the queue log's out-of-band
+ * acknowledgement checkpoint, which may reclaim fully acknowledged prefix segments.
+ * Queue metadata and recovered ready/unacked delivery (including redelivered) remain T08.</p>
  */
 final class AmqpBroker {
 
@@ -298,18 +301,21 @@ final class AmqpBroker {
         private final byte[] header;
         private final byte[] body;
         private final boolean redelivered;
+        /** Queue-local persisted sequence, or -1 for a message that was never logged. */
+        private final long logSequence;
 
         private Message(String exchange, String routingKey, byte[] header, byte[] body,
-                        boolean redelivered) {
+                        boolean redelivered, long logSequence) {
             this.exchange = exchange;
             this.routingKey = routingKey;
             this.header = header;
             this.body = body;
             this.redelivered = redelivered;
+            this.logSequence = logSequence;
         }
 
         private Message redelivered() {
-            return new Message(exchange, routingKey, header, body, true);
+            return new Message(exchange, routingKey, header, body, true, logSequence);
         }
     }
 
@@ -428,7 +434,14 @@ final class AmqpBroker {
         String name = resolveQueueName(session, command.queue(), command.method());
         QueueState queue = requireQueue(session, name, command.method());
         long count = queue.ready.size();
+        long[] loggedSequences = queue.ready.stream()
+                .filter(message -> message.logSequence >= 0)
+                .mapToLong(message -> message.logSequence)
+                .toArray();
         queue.ready.clear();
+        if (queue.log != null && loggedSequences.length > 0) {
+            persistAcknowledgements(queue.name, queue.log, loggedSequences);
+        }
         return count;
     }
 
@@ -652,25 +665,28 @@ final class AmqpBroker {
         session.pending = null;
         releasePendingReservation(session, pending);
         BasicPublish command = pending.command;
-        Message message = new Message(command.exchange(), command.routingKey(),
-                pending.header.rawPayload(), body, false);
         QueueState queue = queues.get(command.routingKey());
         if (queue == null) {
             if (command.mandatory()) {
+                Message message = new Message(command.exchange(), command.routingKey(),
+                        pending.header.rawPayload(), body, false, -1);
                 session.sink.send(new BasicReturn(session.channel, AmqpConstants.REPLY_NO_ROUTE,
                         NO_ROUTE_TEXT, "", command.routingKey()));
                 session.sink.sendContent(message.header, message.body);
             }
             return;
         }
+        long logSequence = -1;
         if (queue.log != null && pending.captureContent) {
             try {
-                queue.log.append(new MessageContent(pending.contentFrames));
+                logSequence = queue.log.append(new MessageContent(pending.contentFrames));
             } catch (IOException failure) {
                 throw AmqpProtocolException.internalError(
                         "cannot append persistent message to durable queue '" + queue.name + "'");
             }
         }
+        Message message = new Message(command.exchange(), command.routingKey(),
+                pending.header.rawPayload(), body, false, logSequence);
         queue.ready.addLast(message);
         pump(queue);
     }
@@ -725,6 +741,9 @@ final class AmqpBroker {
         session.sink.send(new BasicGetOk(session.channel, tag, message.redelivered,
                 message.exchange, message.routingKey, queue.ready.size()));
         session.sink.sendContent(message.header, message.body);
+        if (command.noAck()) {
+            acknowledgeImmediately(queue, message);
+        }
     }
 
     synchronized void ack(ChannelSession session, BasicAck command) {
@@ -746,8 +765,49 @@ final class AmqpBroker {
         removeUnacked(session, selected, affected);
         if (shouldRequeue) {
             requeue(selected, affected);
+        } else {
+            acknowledgeSettled(selected);
         }
         pumpAfterSettlement(session, selected, affected);
+    }
+
+    /**
+     * Persists terminal settlements by queue. Acknowledgement state is side-car storage:
+     * a failed checkpoint is retried by a later acknowledgement/append/close and can only
+     * cause a duplicate redelivery after a crash, never loss of an acknowledged message.
+     */
+    private void acknowledgeSettled(List<Unacked> settled) {
+        Map<QueueState, List<Long>> byQueue = new LinkedHashMap<>();
+        for (Unacked delivery : settled) {
+            // A durable queue can be deleted (or auto-deleted) while its old unacked
+            // deliveries are still in a channel table. Their log generation is already
+            // closed and must not be touched by a late ack/nack/reject; a same-name
+            // redeclaration is a different QueueState and log instance as well.
+            if (!delivery.queue.deleted && queues.get(delivery.queue.name) == delivery.queue
+                    && delivery.queue.log != null && delivery.message.logSequence >= 0) {
+                byQueue.computeIfAbsent(delivery.queue, ignored -> new ArrayList<>())
+                        .add(delivery.message.logSequence);
+            }
+        }
+        for (Map.Entry<QueueState, List<Long>> entry : byQueue.entrySet()) {
+            long[] sequences = entry.getValue().stream().mapToLong(Long::longValue).toArray();
+            persistAcknowledgements(entry.getKey().name, entry.getKey().log, sequences);
+        }
+    }
+
+    private void acknowledgeImmediately(QueueState queue, Message message) {
+        if (queue.log != null && message.logSequence >= 0) {
+            persistAcknowledgements(queue.name, queue.log, new long[]{message.logSequence});
+        }
+    }
+
+    private void persistAcknowledgements(String queueName, QueueLog log, long[] sequences) {
+        try {
+            log.acknowledgeAll(sequences);
+        } catch (IOException failure) {
+            LOG.warn("failed to persist {} acknowledgement(s){}; acknowledgement state may be lost on restart",
+                    sequences.length, queueName == null ? "" : " for queue '" + queueName + "'", failure);
+        }
     }
 
     /**
@@ -866,6 +926,9 @@ final class AmqpBroker {
         session.sink.send(new BasicDeliver(session.channel, consumer.tag, tag, message.redelivered,
                 message.exchange, message.routingKey));
         session.sink.sendContent(message.header, message.body);
+        if (consumer.noAck) {
+            acknowledgeImmediately(consumer.queue, message);
+        }
     }
 
     private long allocateDeliveryTag(ChannelSession session) {

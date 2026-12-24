@@ -8,10 +8,12 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -39,6 +41,16 @@ import java.util.zip.CRC32C;
  * {@code .lock} until {@link #close()}. A failed append is truncated back to its previous
  * end and the append channel is reopened lazily on retry. If that rollback itself fails,
  * the instance is poisoned and rejects further I/O until it is closed and reopened.</p>
+ *
+ * <p>T07 adds an acknowledgement side-car: {@link #acknowledgeAll(long...)} records a
+ * coalesced interval set in {@code ack.checkpoint}, never in the append-only data log.
+ * The checkpoint is written to a temporary file, forced, atomically renamed and (on
+ * POSIX) followed by a directory force; it is published only after all appended data it
+ * references has been forced. Its exclusive low watermark can advance by whole segments
+ * only, so a fully acknowledged leading segment is detached and unlinked without ever
+ * modifying a batch. A crash leaves either the previous or the atomically published
+ * checkpoint; recovery validates the complete disk image before truncating or deleting
+ * anything.</p>
  */
 public final class QueueLog implements AutoCloseable {
 
@@ -51,32 +63,50 @@ public final class QueueLog implements AutoCloseable {
     private static final int COUNT_OFFSET = 8;
     private static final int CRC_OFFSET = 12;
     private static final Pattern SEGMENT_NAME = Pattern.compile("\\d{20}\\.log");
+    private static final Pattern INDEX_FILE = Pattern.compile("\\d{20}\\.index(?:\\.tmp)?");
     private static final String LOCK_FILE_NAME = ".lock";
 
     private final Path directory;
     private final LogConfig config;
+    private final CheckpointObserver checkpointObserver;
     private final FileChannel lockChannel;
     private final List<Segment> segments = new ArrayList<>();
+    private final AckRanges acknowledged = new AckRanges();
+    private final List<Segment> obsoleteSegments = new ArrayList<>();
     private final RecoveryReport recoveryReport;
     private FileLock writerLock;
     private IOException poisoningFailure;
     private Segment active;
     private long nextSequence;
+    /** Exclusive low watermark: all seq below it are acknowledged and their segments reclaimed. */
+    private long reclaimedThrough;
+    private boolean checkpointDirty;
     private boolean closed;
 
     public QueueLog(Path directory, LogConfig config) throws IOException {
+        this(directory, config, CheckpointObserver.NONE);
+    }
+
+    /** Package-private checkpoint-interruption seam used by deterministic recovery tests. */
+    QueueLog(Path directory, LogConfig config, CheckpointObserver checkpointObserver) throws IOException {
         this.directory = Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
         this.config = Objects.requireNonNull(config, "config");
+        this.checkpointObserver = Objects.requireNonNull(checkpointObserver, "checkpointObserver");
         Files.createDirectories(this.directory);
         this.lockChannel = FileChannel.open(this.directory.resolve(LOCK_FILE_NAME),
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         boolean constructed = false;
         try {
             this.writerLock = tryAcquireWriterLock();
-            if (Files.exists(this.directory.resolve(LogStore.DELETION_MARKER))) {
+            if (LogStore.hasDeletionMarker(this.directory)) {
                 throw new PendingDeletionException(this.directory);
             }
-            Recovery recovery = recover();
+            AckCheckpoint checkpoint = AckCheckpointFile.read(this.directory).orElse(null);
+            if (checkpoint != null) {
+                this.reclaimedThrough = checkpoint.reclaimedThrough();
+                this.acknowledged.addAll(checkpoint.acknowledgedRanges());
+            }
+            Recovery recovery = recover(checkpoint);
             this.segments.addAll(recovery.segments());
             this.nextSequence = recovery.nextSequence();
             this.recoveryReport = recovery.report();
@@ -113,6 +143,10 @@ public final class QueueLog implements AutoCloseable {
             throw new IllegalArgumentException("a batch must contain at least one message");
         }
         List<MessageContent> contents = List.copyOf(messages);
+        // A failed checkpoint write may already have been atomically published. Retry it
+        // before choosing a segment so an old fully-acked active segment can never receive
+        // a new message below the published low watermark.
+        completePendingAckWork();
         byte[] batch = encodeBatch(contents);
         long firstSequence = nextSequence;
 
@@ -205,7 +239,7 @@ public final class QueueLog implements AutoCloseable {
     public synchronized Optional<StoredMessage> read(long sequence) throws IOException {
         ensureOpen();
         ensureNotPoisoned();
-        if (sequence < 0 || sequence >= nextSequence) {
+        if (sequence < 0 || sequence >= nextSequence || sequence < reclaimedThrough) {
             return Optional.empty();
         }
         Segment segment = segmentFor(sequence);
@@ -260,13 +294,16 @@ public final class QueueLog implements AutoCloseable {
     }
 
     /**
-     * Forces every batch appended through this instance that has not yet been forced,
-     * including older segments that have already been rolled. This is the data boundary
-     * used by the T06 durability benchmark: it calls {@link FileChannel#force(boolean)} with
-     * metadata enabled on the data file(s). Sparse indexes are advisory and are rebuilt
-     * from the data log when absent; index files and directory entries are not forced by
-     * this call. A failed force leaves that segment and later dirty segments eligible for a
-     * retry. Crash injection and the full recovery boundary are left to T08.
+     * Forces every retained segment not yet known to be stable, including older segments
+     * that have already been rolled. Newly appended batches are dirty; segments loaded or
+     * repaired by recovery are conservatively dirty too until a force succeeds. This is
+     * the data boundary used by the T06 durability benchmark: it calls
+     * {@link FileChannel#force(boolean)} with metadata enabled on the data file(s). Sparse
+     * indexes are advisory and are rebuilt from the data log when absent; index files and
+     * directory entries are not forced by this call (checkpoint publication separately
+     * syncs the directory on POSIX). A failed force leaves that segment and later dirty
+     * segments eligible for a retry. Crash injection and the full recovery boundary are
+     * left to T08.
      */
     public synchronized void forceData() throws IOException {
         ensureOpen();
@@ -297,6 +334,183 @@ public final class QueueLog implements AutoCloseable {
         }
     }
 
+    /**
+     * Marks one persisted message sequence as acknowledged and installs an atomic
+     * acknowledgement checkpoint. Acknowledgement is idempotent: a sequence below the
+     * reclaimed low watermark is already acknowledged, while an unassigned sequence is
+     * rejected. The data log is never rewritten. A successful call may also delete whole
+     * leading segments whose every sequence is now covered by the acknowledged prefix.
+     *
+     * <p>If checkpoint I/O fails, the in-memory acknowledgement remains recorded and the
+     * next acknowledgement, append or close retries the write. The runtime low watermark
+     * only advances after the atomic checkpoint write returns; after a crash the previous
+     * or the new checkpoint is authoritative, never a partially written temporary.</p>
+     */
+    public synchronized void acknowledge(long sequence) throws IOException {
+        acknowledgeAll(sequence);
+    }
+
+    /**
+     * Records a batch of acknowledgements (for example {@code basic.ack multiple}) with
+     * one checkpoint write. All sequences are validated before any in-memory state changes.
+     */
+    public synchronized void acknowledgeAll(long... sequences) throws IOException {
+        ensureOpen();
+        ensureNotPoisoned();
+        Objects.requireNonNull(sequences, "sequences");
+        for (long sequence : sequences) {
+            if (sequence < 0 || sequence >= nextSequence) {
+                throw new IllegalArgumentException("acknowledgement sequence " + sequence
+                        + " is outside [0, " + nextSequence + ")");
+            }
+        }
+        boolean changed = false;
+        for (long sequence : sequences) {
+            if (sequence >= reclaimedThrough) {
+                changed |= acknowledged.add(sequence);
+            }
+        }
+        if (changed) {
+            checkpointDirty = true;
+        }
+        completePendingAckWork();
+    }
+
+    /**
+     * Returns true for an acknowledged retained sequence and for the already reclaimed
+     * prefix. Sequences that were never assigned or are not acknowledged return false.
+     */
+    public synchronized boolean isAcknowledged(long sequence) {
+        if (sequence < 0 || sequence >= nextSequence) {
+            return false;
+        }
+        return sequence < reclaimedThrough || acknowledged.contains(sequence);
+    }
+
+    /** Sorted, coalesced acknowledged ranges above the reclaimed low watermark. */
+    public synchronized List<AckRange> acknowledgedRanges() {
+        return acknowledged.ranges();
+    }
+
+    /** Exclusive low watermark: sequences {@code [0, reclaimedThrough)} are acked and reclaimed. */
+    public synchronized long reclaimedThrough() {
+        return reclaimedThrough;
+    }
+
+    /**
+     * Finishes acknowledgement work that may be pending after an earlier I/O failure.
+     * Appends call this first because a checkpoint that was atomically published just
+     * before its caller saw an error already includes the advanced low watermark.
+     */
+    private void completePendingAckWork() throws IOException {
+        if (checkpointDirty) {
+            // The checkpoint records nextSequence, including the unacknowledged tail. Its
+            // atomic replacement may not become durable ahead of data that is still only
+            // in the page cache, or a power loss could leave a checkpoint longer than the
+            // recoverable log. Force every appended data segment first (the same boundary
+            // as forceData); POSIX also needs the directory entry sync performed below.
+            // A poisoned log fails inside forceData and leaves the in-memory acks pending.
+            forceData();
+            AckCheckpointFile.forceDirectory(directory);
+
+            long snapshotBase = nextReclaimBoundary();
+            AckRanges snapshotRanges = acknowledged.copy();
+            snapshotRanges.removeBelow(snapshotBase);
+            AckCheckpoint snapshot = new AckCheckpoint(nextSequence, snapshotBase, snapshotRanges.ranges());
+            AckCheckpointFile.write(directory, snapshot, checkpointObserver);
+
+            // The atomic replacement returned normally, so the snapshot is now authoritative.
+            checkpointDirty = false;
+            if (snapshotBase > reclaimedThrough) {
+                reclaimedThrough = snapshotBase;
+                acknowledged.removeBelow(snapshotBase);
+                IOException detachFailure = detachObsoleteSegments(snapshotBase);
+                if (detachFailure != null) {
+                    try {
+                        deleteObsoleteSegments();
+                    } catch (IOException deleteFailure) {
+                        detachFailure.addSuppressed(deleteFailure);
+                    }
+                    throw detachFailure;
+                }
+            }
+        }
+        if (!obsoleteSegments.isEmpty()) {
+            deleteObsoleteSegments();
+        }
+    }
+
+    /** The whole-segment boundary reached by the contiguous acknowledged prefix. */
+    private long nextReclaimBoundary() {
+        long contiguousAcknowledged = acknowledged.contiguousThrough(reclaimedThrough);
+        long boundary = reclaimedThrough;
+        for (Segment segment : segments) {
+            long end = Math.addExact(segment.baseSequence, segment.messageCount);
+            if (segment.baseSequence < boundary) {
+                if (end > boundary) {
+                    throw new IllegalStateException("segment " + segment.baseSequence
+                            + " crosses the reclaimed low watermark " + boundary);
+                }
+                continue;
+            }
+            if (segment.baseSequence != boundary || end > contiguousAcknowledged) {
+                break;
+            }
+            boundary = end;
+        }
+        return boundary;
+    }
+
+    /**
+     * Removes reclaimed prefixes from the live segment list before any unlink. Closing the
+     * old active append channel is part of detaching it; a close failure is returned so
+     * the caller can still attempt the unlink and retry cleanup on a later operation.
+     */
+    private IOException detachObsoleteSegments(long newBase) {
+        IOException failure = null;
+        int index = 0;
+        while (index < segments.size()) {
+            Segment segment = segments.get(index);
+            long end = Math.addExact(segment.baseSequence, segment.messageCount);
+            if (segment.baseSequence >= newBase) {
+                index++;
+                continue;
+            }
+            if (end > newBase) {
+                throw new IllegalStateException("cannot reclaim part of segment " + segment.baseSequence
+                        + ": new low watermark is " + newBase);
+            }
+            segments.remove(index);
+            obsoleteSegments.add(segment);
+            if (segment == active) {
+                active = null;
+                FileChannel channel = segment.appendChannel;
+                segment.appendChannel = null;
+                if (channel != null) {
+                    try {
+                        channel.close();
+                    } catch (IOException closeFailure) {
+                        failure = closeFailure;
+                    }
+                }
+            }
+        }
+        return failure;
+    }
+
+    private void deleteObsoleteSegments() throws IOException {
+        Iterator<Segment> remaining = obsoleteSegments.iterator();
+        while (remaining.hasNext()) {
+            Segment segment = remaining.next();
+            // Stop at the first failure. Deleting a later segment after an earlier one
+            // was left behind would create a hole below the checkpoint low watermark
+            // that recovery would have to treat as corruption.
+            Files.deleteIfExists(segment.indexPath);
+            Files.deleteIfExists(segment.dataPath);
+            remaining.remove();
+        }
+    }
+
     public RecoveryReport recoveryReport() {
         return recoveryReport;
     }
@@ -314,7 +528,8 @@ public final class QueueLog implements AutoCloseable {
         try {
             LogStore.writeDeletionMarker(directory);
         } catch (IOException failure) {
-            if (!Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER))) {
+            if (!Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER),
+                    LinkOption.NOFOLLOW_LINKS)) {
                 throw failure;
             }
             // The marker exists (possibly from a force error); the tombstone is present.
@@ -327,12 +542,26 @@ public final class QueueLog implements AutoCloseable {
         if (closed) {
             return;
         }
-        closed = true;
         IOException failure = null;
+        // The deletion marker makes this generation unreachable; its checkpoint must not
+        // be resurrected while LogStore is wiping the directory.
+        if (!Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER), LinkOption.NOFOLLOW_LINKS)
+                && (checkpointDirty || !obsoleteSegments.isEmpty())) {
+            try {
+                completePendingAckWork();
+            } catch (IOException ackFailure) {
+                failure = ackFailure;
+            }
+        }
+        closed = true;
         try {
             closeAppendChannel();
         } catch (IOException closeFailure) {
-            failure = closeFailure;
+            if (failure == null) {
+                failure = closeFailure;
+            } else {
+                failure.addSuppressed(closeFailure);
+            }
         }
         try {
             releaseWriterLock();
@@ -481,7 +710,12 @@ public final class QueueLog implements AutoCloseable {
         return found;
     }
 
-    private Recovery recover() throws IOException {
+    private Recovery recover(AckCheckpoint checkpoint) throws IOException {
+        long checkpointBase = checkpoint == null ? 0 : checkpoint.reclaimedThrough();
+        long checkpointNext = checkpoint == null ? 0 : checkpoint.nextSequence();
+        // A temp file is never authoritative. Remove whatever a crash left behind; the
+        // previous or the atomically installed target checkpoint is the whole truth.
+        Files.deleteIfExists(AckCheckpointFile.temporaryPath(directory));
         List<Path> paths = new ArrayList<>();
         try (Stream<Path> files = Files.list(directory)) {
             files.filter(Files::isRegularFile)
@@ -490,56 +724,136 @@ public final class QueueLog implements AutoCloseable {
         }
         paths.sort((left, right) -> left.getFileName().toString().compareTo(right.getFileName().toString()));
 
+        /*
+         * Read-only preflight over every surviving segment, including those a committed
+         * checkpoint now makes obsolete. Nothing below may truncate or unlink: a bad
+         * checkpoint must fail closed and leave the disk image available for inspection.
+         * Only the newest retained segment is allowed to have an incomplete tail; stale
+         * segments were fully valid when the checkpoint covering them was published.
+         *
+         * Obsolete segments below checkpointBase may have holes: a previous cleanup can
+         * fail after unlinking some of them. The checkpoint already authorizes deleting
+         * all of them, so only the retained chain from checkpointBase must be contiguous.
+         */
+        List<ScannedSegment> scanned = new ArrayList<>();
+        for (int index = 0; index < paths.size(); index++) {
+            Path dataPath = paths.get(index);
+            long baseSequence = parseBaseSequence(dataPath);
+            boolean retainedNewest = index == paths.size() - 1 && baseSequence >= checkpointBase;
+            ScanResult scan = scanSegment(dataPath, baseSequence, retainedNewest);
+            scanned.add(new ScannedSegment(dataPath, indexPath(baseSequence), baseSequence, scan, retainedNewest));
+        }
+
+        long recoveredNext = checkpointBase;
+        for (ScannedSegment segment : scanned) {
+            long end = Math.addExact(segment.baseSequence(), segment.scan().messageCount());
+            if (segment.baseSequence() < checkpointBase) {
+                if (end > checkpointBase) {
+                    throw new CorruptedLogException("checkpoint low watermark " + checkpointBase
+                            + " splits segment " + segment.dataPath().getFileName() + " ending at seq " + end);
+                }
+                continue;
+            }
+            if (segment.baseSequence() != recoveredNext) {
+                throw new CorruptedLogException("segment " + segment.dataPath().getFileName()
+                        + " starts at seq " + segment.baseSequence()
+                        + " but the previous retained log prefix ends at " + recoveredNext);
+            }
+            recoveredNext = end;
+        }
+        if (checkpoint != null && recoveredNext < checkpointNext) {
+            throw new CorruptedLogException("acknowledgement checkpoint records next sequence "
+                    + checkpointNext + " but the retained log ends at " + recoveredNext);
+        }
+
+        // Validation passed. A checkpoint below this low watermark authorises only fully
+        // covered stale segments to be removed; unlink those and any orphaned indexes.
+        for (ScannedSegment segment : scanned) {
+            if (segment.baseSequence() < checkpointBase) {
+                Files.deleteIfExists(segment.indexPath());
+                Files.deleteIfExists(segment.dataPath());
+            }
+        }
+        deleteReclaimedOrphanIndexes(checkpointBase);
+
         List<Segment> recovered = new ArrayList<>();
-        long expectedNext = 0;
         long totalMessages = 0;
         int rebuilt = 0;
         int loaded = 0;
         long discarded = 0;
         Segment activeSegment = null;
-
-        for (int index = 0; index < paths.size(); index++) {
-            Path dataPath = paths.get(index);
-            long baseSequence = parseBaseSequence(dataPath);
-            boolean newest = index == paths.size() - 1;
-            if (baseSequence != expectedNext) {
-                throw new CorruptedLogException("segment " + dataPath.getFileName() + " starts at seq "
-                        + baseSequence + " but the previous log prefix ends at " + expectedNext);
+        for (ScannedSegment scannedSegment : scanned) {
+            if (scannedSegment.baseSequence() < checkpointBase) {
+                continue;
             }
-            ScanResult scan = scanSegment(dataPath, baseSequence, newest);
+            ScanResult scan = scannedSegment.scan();
             discarded += scan.discardedTailBytes();
+            if (scan.discardedTailBytes() > 0) {
+                try (FileChannel writer = FileChannel.open(scannedSegment.dataPath(), StandardOpenOption.WRITE)) {
+                    writer.truncate(scan.bytes());
+                }
+            }
             if (scan.bytes() == 0) {
-                Path indexFile = indexPath(baseSequence);
-                Files.deleteIfExists(dataPath);
-                Files.deleteIfExists(indexFile);
+                Files.deleteIfExists(scannedSegment.indexPath());
+                Files.deleteIfExists(scannedSegment.dataPath());
                 continue;
             }
 
-            Path indexFile = indexPath(baseSequence);
-            List<IndexEntry> fromDisk = readIndex(indexFile, scan.bytes());
-            Segment segment = new Segment(baseSequence, dataPath, indexFile);
+            List<IndexEntry> fromDisk = readIndex(scannedSegment.indexPath(), scan.bytes());
+            Segment segment = new Segment(scannedSegment.baseSequence(), scannedSegment.dataPath(),
+                    scannedSegment.indexPath());
             segment.messageCount = scan.messageCount();
             segment.size = scan.bytes();
             segment.indexes.addAll(scan.indexes());
+            // Recovery cannot know which page-cache writes from a previous process survived
+            // a power boundary. Conservatively treat every recovered (or repaired) segment
+            // as unforced so the next acknowledgement checkpoints only after forceData().
+            segment.unforced = true;
             if (fromDisk != null && fromDisk.equals(scan.indexes())) {
                 loaded++;
             } else {
-                writeIndexAtomically(indexFile, scan.indexes());
+                writeIndexAtomically(scannedSegment.indexPath(), scan.indexes());
                 rebuilt++;
             }
             recovered.add(segment);
-            expectedNext = Math.addExact(baseSequence, scan.messageCount());
             totalMessages = Math.addExact(totalMessages, scan.messageCount());
-            if (newest) {
+            if (scannedSegment.retainedNewest()) {
                 activeSegment = segment;
             }
         }
 
         RecoveryReport report = new RecoveryReport(recovered.size(), totalMessages, rebuilt, loaded, discarded);
-        return new Recovery(recovered, expectedNext, report, activeSegment);
+        return new Recovery(recovered, recoveredNext, report, activeSegment);
     }
 
-    private ScanResult scanSegment(Path dataPath, long baseSequence, boolean repairTail) throws IOException {
+    private void deleteReclaimedOrphanIndexes(long checkpointBase) throws IOException {
+        if (checkpointBase == 0) {
+            return;
+        }
+        List<Path> candidates;
+        try (Stream<Path> files = Files.list(directory)) {
+            candidates = files.filter(Files::isRegularFile)
+                    .filter(path -> INDEX_FILE.matcher(path.getFileName().toString()).matches())
+                    .toList();
+        }
+        for (Path candidate : candidates) {
+            try {
+                long base = Long.parseLong(candidate.getFileName().toString().substring(0, 20));
+                if (base < checkpointBase) {
+                    Files.deleteIfExists(candidate);
+                }
+            } catch (NumberFormatException ignored) {
+                // A 20-digit string beyond long range is not a segment this log created.
+            }
+        }
+    }
+
+    /**
+     * Reads and validates a segment without modifying it. Only the newest retained
+     * segment may return a valid prefix followed by an invalid tail; the caller applies
+     * the actual truncate after checkpoint consistency has been verified.
+     */
+    private ScanResult scanSegment(Path dataPath, long baseSequence, boolean allowInvalidTail) throws IOException {
         long fileSize = Files.size(dataPath);
         long offset = 0;
         long messageCount = 0;
@@ -551,12 +865,9 @@ public final class QueueLog implements AutoCloseable {
                 try {
                     parsed = readBatch(channel, offset, fileSize);
                 } catch (InvalidBatchException invalid) {
-                    if (!repairTail) {
+                    if (!allowInvalidTail) {
                         throw new CorruptedLogException("sealed segment " + dataPath.getFileName()
                                 + " is invalid at batch offset " + offset + ": " + invalid.getMessage(), invalid);
-                    }
-                    try (FileChannel writer = FileChannel.open(dataPath, StandardOpenOption.WRITE)) {
-                        writer.truncate(offset);
                     }
                     return new ScanResult(messageCount, offset, indexes, fileSize - offset);
                 }
@@ -755,6 +1066,10 @@ public final class QueueLog implements AutoCloseable {
 
     private record ScanResult(long messageCount, long bytes, List<IndexEntry> indexes,
                               long discardedTailBytes) {
+    }
+
+    private record ScannedSegment(Path dataPath, Path indexPath, long baseSequence,
+                                  ScanResult scan, boolean retainedNewest) {
     }
 
     private record Recovery(List<Segment> segments, long nextSequence, RecoveryReport report,
