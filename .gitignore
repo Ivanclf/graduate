@@ -1,3 +1,7 @@
 .idea
 .vscode
 doc
+
+# 本地实验记录与协作指引不作为仓库内容提交
+/experiments/
+/AGENT.md
