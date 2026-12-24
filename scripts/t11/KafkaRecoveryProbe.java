@@ -107,11 +107,13 @@ public final class KafkaRecoveryProbe {
     }
 
     private static void markReady(String sentinel, String state) {
-        if (sentinel.equals("-")) {
+        if (sentinel.equals("-") || !"ready".equals(state)) {
             return;
         }
         try {
-            Files.writeString(Path.of(sentinel), state + "\n", StandardCharsets.UTF_8,
+            // A separate marker avoids racing the host's read of the started sentinel on a
+            // Windows bind mount. The host only tests this file's existence, never its contents.
+            Files.writeString(Path.of(sentinel + ".ready"), "ready\n", StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         } catch (Exception ignored) {
             // The stdout status remains authoritative; the host will report the process timeout.

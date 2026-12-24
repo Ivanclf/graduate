@@ -419,16 +419,13 @@ function Wait-ProbeStarted($Process, $Tasks, [string]$SentinelHost, [string]$Pro
 }
 
 function Wait-ProbeReadyFile($Process, [string]$SentinelHost, [Diagnostics.Stopwatch]$Clock, [string]$ProbeLabel) {
+    $readyHost = $SentinelHost + ".ready"
     while ($true) {
-        if (Test-Path -LiteralPath $SentinelHost -PathType Leaf) {
-            $state = ([IO.File]::ReadAllText($SentinelHost, [Text.Encoding]::UTF8)).Trim()
-            if ($state -eq "ready") {
-                $Clock.Stop()
-                return
-            }
-            if ($state -eq "timeout") {
-                throw "$ProbeLabel probe wrote timeout marker"
-            }
+        # The probe creates a distinct ready marker; only existence is tested. Reading the
+        # marker while the JVM writes it can fail with a Windows sharing violation.
+        if (Test-Path -LiteralPath $readyHost -PathType Leaf) {
+            $Clock.Stop()
+            return
         }
         if ($Process.HasExited) {
             throw "$ProbeLabel probe exited before writing ready marker (exit=$($Process.ExitCode))"
@@ -673,7 +670,7 @@ workload=one producer, one durable queue/topic, persistent body, durable publish
 mq_settings=storage-directory, durable queue, delivery-mode=2, confirm outstanding=1; -Xms256m -Xmx1g; memory/storage watermark=2GiB/1GiB to allow pure producer backlog; other broker settings default
 rabbitmq_settings=3.13.7 single node, optional management/prometheus plugins disabled, durable quorum queue (Raft WAL fsynced before confirm), persistent body, PerfTest confirm=1
 kafka_settings=4.0.0 single node KRaft, 1 partition, RF=1, min.insync.replicas=1, flush.messages=1, acks=all, idempotence=true, max.inflight=1, linger.ms=0, batch.size=0, no compression, buffer.memory=2*body (2048/131072 B for 1024/65536 B bodies) so at most one record batch is resident
-recovery_definition=host monotonic time from issuing docker start after SIGKILL to a ready probe observing all N confirmed messages
+recovery_definition=host monotonic time from issuing docker start after SIGKILL to existence of the probe's ready marker written when it observes all N confirmed messages
 "@
     Write-Utf8 (Join-Path $resultDir "invocation.txt") ($invocationText + "`n")
     $runMeta = [ordered]@{
