@@ -492,6 +492,29 @@ public sealed interface AmqpCommand {
         }
     }
 
+    /** Enables publisher confirms for this channel; delivery tags are one-based publish ordinals. */
+    record ConfirmSelect(int channel, boolean noWait) implements AmqpCommand {
+        public ConfirmSelect {
+            requireChannel(channel);
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.CONFIRM_SELECT;
+        }
+    }
+
+    record ConfirmSelectOk(int channel) implements AmqpCommand {
+        public ConfirmSelectOk {
+            requireChannel(channel);
+        }
+
+        @Override
+        public AmqpMethod method() {
+            return AmqpMethod.CONFIRM_SELECT_OK;
+        }
+    }
+
     record ExchangeDeclare(int channel, int ticket, String exchange, String type,
                            boolean passive, boolean durable, boolean autoDelete, boolean internal,
                            boolean noWait, Map<String, Object> arguments) implements AmqpCommand {

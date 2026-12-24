@@ -17,6 +17,8 @@ import com.project.mq.protocol.AmqpCommand.BasicQos;
 import com.project.mq.protocol.AmqpCommand.BasicQosOk;
 import com.project.mq.protocol.AmqpCommand.BasicReject;
 import com.project.mq.protocol.AmqpCommand.BasicReturn;
+import com.project.mq.protocol.AmqpCommand.ConfirmSelect;
+import com.project.mq.protocol.AmqpCommand.ConfirmSelectOk;
 import com.project.mq.protocol.AmqpCommand.QueueDeclare;
 import com.project.mq.protocol.AmqpCommand.QueueDelete;
 import com.project.mq.protocol.AmqpCommand.QueuePurge;
@@ -29,7 +31,9 @@ import com.project.mq.protocol.AmqpProtocolException;
 import com.project.mq.protocol.FrameProtocolException;
 import com.project.mq.storage.LogStore;
 import com.project.mq.storage.MessageContent;
+import com.project.mq.storage.QueueDefinition;
 import com.project.mq.storage.QueueLog;
+import com.project.mq.storage.StoredMessage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -100,6 +104,65 @@ final class AmqpBroker {
         this.logStore = logStore;
         this.maxPendingCapturedBytesPerConnection = logStore == null ? 0
                 : (long) logStore.config().maxBatchBytes() - QueueLog.BATCH_HEADER_BYTES;
+        recoverDurableQueues();
+    }
+
+    /**
+     * Rebuilds ordinary durable queues before the server starts accepting sockets. Every
+     * retained, non-acknowledged sequence becomes ready; the accepted delivery bit side-car
+     * decides whether it must be presented as redelivered. No consumer or channel survives
+     * a crash, so recovery never recreates an unacked delivery table.
+     *
+     * <p>Durable exclusive/auto-delete declarations are connection-scoped lifetimes and
+     * are deliberately not resurrected after their owner vanished. Their old generation is
+     * deleted through the same tombstone protocol as an explicit delete.</p>
+     */
+    private void recoverDurableQueues() {
+        if (logStore == null) {
+            return;
+        }
+        List<QueueDefinition> definitions;
+        try {
+            definitions = logStore.durableQueueDefinitions();
+        } catch (IOException failure) {
+            throw new IllegalStateException("cannot read durable queue metadata", failure);
+        }
+        for (QueueDefinition definition : definitions) {
+            if (definition.exclusive() || definition.autoDelete()) {
+                try {
+                    logStore.deleteQueue(definition.name());
+                } catch (IOException failure) {
+                    throw new IllegalStateException("cannot discard connection-scoped durable queue '"
+                            + definition.name() + "'", failure);
+                }
+                continue;
+            }
+            QueueState recovered;
+            QueueLog log;
+            try {
+                log = logStore.openQueue(definition.name());
+                QueueState queue = new QueueState(definition.name(), true, false, false,
+                        definition.arguments(), -1, log);
+                for (long sequence = log.reclaimedThrough(); sequence < log.nextSequence(); sequence++) {
+                    if (log.isAcknowledged(sequence)) {
+                        continue;
+                    }
+                    long retained = sequence;
+                    StoredMessage stored = log.read(retained).orElseThrow(() ->
+                            new IOException("retained unacknowledged sequence " + retained
+                                    + " is missing from durable queue '" + definition.name() + "'"));
+                    MessageContent content = stored.content();
+                    queue.ready.addLast(new Message("", definition.name(),
+                            content.headerFrame().payload(), content.body(),
+                            log.wasDeliveryAttempted(sequence), sequence));
+                }
+                recovered = queue;
+            } catch (IOException failure) {
+                throw new IllegalStateException("cannot recover durable queue '"
+                        + definition.name() + "'", failure);
+            }
+            queues.put(definition.name(), recovered);
+        }
     }
 
     /**
@@ -150,6 +213,8 @@ final class AmqpBroker {
         private boolean closing;
         private boolean released;
         private PendingPublish pending;
+        private boolean publisherConfirms;
+        private long nextPublishSequence = 1;
 
         private ChannelSession(long connectionId, int channel, Sink sink) {
             this.connectionId = connectionId;
@@ -236,6 +301,7 @@ final class AmqpBroker {
 
     private static final class PendingPublish {
         private final BasicPublish command;
+        private final long confirmSequence;
         private AmqpContentHeader header;
         private final List<byte[]> bodyBlocks = new ArrayList<>();
         private int lastBlockUsed;
@@ -247,8 +313,9 @@ final class AmqpBroker {
         private boolean captureContent;
         private final List<AmqpFrame> contentFrames = new ArrayList<>();
 
-        private PendingPublish(BasicPublish command) {
+        private PendingPublish(BasicPublish command, long confirmSequence) {
             this.command = command;
+            this.confirmSequence = confirmSequence;
         }
 
         /** Copies arriving bytes into bounded blocks so one-byte frames retain no one-byte arrays. */
@@ -401,6 +468,8 @@ final class AmqpBroker {
             if (command.durable() && logStore != null) {
                 try {
                     log = logStore.openQueue(name);
+                    logStore.registerDurableQueue(new QueueDefinition(name, command.exclusive(),
+                            command.autoDelete(), command.arguments()));
                 } catch (IOException failure) {
                     throw AmqpProtocolException.internalError(
                             "cannot open durable queue log for '" + name + "'");
@@ -501,6 +570,14 @@ final class AmqpBroker {
         }
     }
 
+    /** Enables one-based publisher confirms for subsequent publishes on this channel. */
+    synchronized void confirmSelect(ChannelSession session, ConfirmSelect command) {
+        session.publisherConfirms = true;
+        if (!command.noWait()) {
+            session.sink.send(new ConfirmSelectOk(session.channel));
+        }
+    }
+
     synchronized void consume(ChannelSession session, BasicConsume command) {
         requireTicket(session, command.ticket(), command.method());
         String name = resolveQueueName(session, command.queue(), command.method());
@@ -566,7 +643,15 @@ final class AmqpBroker {
                     "basic.publish immediate=true is not supported",
                     command.method().classId(), command.method().methodId());
         }
-        session.pending = new PendingPublish(command);
+        long confirmSequence = -1;
+        if (session.publisherConfirms) {
+            if (session.nextPublishSequence <= 0) {
+                throw AmqpProtocolException.internalError(
+                        "publisher confirm sequence space exhausted on channel " + session.channel);
+            }
+            confirmSequence = session.nextPublishSequence++;
+        }
+        session.pending = new PendingPublish(command, confirmSequence);
     }
 
     synchronized void receiveHeader(ChannelSession session, AmqpContentHeader header) {
@@ -665,6 +750,7 @@ final class AmqpBroker {
         session.pending = null;
         releasePendingReservation(session, pending);
         BasicPublish command = pending.command;
+        long confirmSequence = pending.confirmSequence;
         QueueState queue = queues.get(command.routingKey());
         if (queue == null) {
             if (command.mandatory()) {
@@ -674,13 +760,29 @@ final class AmqpBroker {
                         NO_ROUTE_TEXT, "", command.routingKey()));
                 session.sink.sendContent(message.header, message.body);
             }
+            confirmPublished(session, confirmSequence);
             return;
         }
         long logSequence = -1;
+        boolean confirmSelected = confirmSequence >= 0;
         if (queue.log != null && pending.captureContent) {
             try {
                 logSequence = queue.log.append(new MessageContent(pending.contentFrames));
+                if (confirmSelected) {
+                    // A positive publisher confirm is a durability boundary, not merely a
+                    // successful FileChannel.write: the data and a new segment's POSIX
+                    // directory entry must both be forced before the ack is emitted.
+                    queue.log.forceDataAndDirectory();
+                }
             } catch (IOException failure) {
+                if (logSequence >= 0) {
+                    // The append already assigned a sequence. Keep the live ready queue
+                    // consistent with the log, but do not positively confirm it. The
+                    // connection error makes the publisher's outcome explicitly uncertain.
+                    Message uncertain = new Message(command.exchange(), command.routingKey(),
+                            pending.header.rawPayload(), body, false, logSequence);
+                    queue.ready.addLast(uncertain);
+                }
                 throw AmqpProtocolException.internalError(
                         "cannot append persistent message to durable queue '" + queue.name + "'");
             }
@@ -688,7 +790,14 @@ final class AmqpBroker {
         Message message = new Message(command.exchange(), command.routingKey(),
                 pending.header.rawPayload(), body, false, logSequence);
         queue.ready.addLast(message);
+        confirmPublished(session, confirmSequence);
         pump(queue);
+    }
+
+    private static void confirmPublished(ChannelSession session, long confirmSequence) {
+        if (confirmSequence >= 0) {
+            session.sink.send(new BasicAck(session.channel, confirmSequence, false));
+        }
     }
 
     private static long reservedBodyBytes(long bodySize) {
@@ -736,6 +845,12 @@ final class AmqpBroker {
         }
         long tag = allocateDeliveryTag(session);
         if (!command.noAck()) {
+            try {
+                recordDeliveryAttempt(queue, message);
+            } catch (RuntimeException failure) {
+                queue.ready.addFirst(message);
+                throw failure;
+            }
             session.unacked.put(tag, new Unacked(tag, null, queue, message));
         }
         session.sink.send(new BasicGetOk(session.channel, tag, message.redelivered,
@@ -917,17 +1032,38 @@ final class AmqpBroker {
 
     private void deliver(Consumer consumer, Message message) {
         ChannelSession session = consumer.channel;
-        long tag = allocateDeliveryTag(session);
         if (!consumer.noAck) {
+            try {
+                recordDeliveryAttempt(consumer.queue, message);
+            } catch (RuntimeException failure) {
+                consumer.queue.ready.addFirst(message);
+                throw failure;
+            }
+            long tag = allocateDeliveryTag(session);
             session.unacked.put(tag, new Unacked(tag, consumer, consumer.queue, message));
             consumer.outstanding++;
             session.globalOutstanding++;
+            session.sink.send(new BasicDeliver(session.channel, consumer.tag, tag, message.redelivered,
+                    message.exchange, message.routingKey));
+            session.sink.sendContent(message.header, message.body);
+            return;
         }
+        long tag = allocateDeliveryTag(session);
         session.sink.send(new BasicDeliver(session.channel, consumer.tag, tag, message.redelivered,
                 message.exchange, message.routingKey));
         session.sink.sendContent(message.header, message.body);
-        if (consumer.noAck) {
-            acknowledgeImmediately(consumer.queue, message);
+        acknowledgeImmediately(consumer.queue, message);
+    }
+
+    private static void recordDeliveryAttempt(QueueState queue, Message message) {
+        if (queue.log == null || message.logSequence < 0) {
+            return;
+        }
+        try {
+            queue.log.recordDeliveryAttempt(message.logSequence);
+        } catch (IOException failure) {
+            throw AmqpProtocolException.internalError(
+                    "cannot persist delivery attempt for durable queue '" + queue.name + "'");
         }
     }
 

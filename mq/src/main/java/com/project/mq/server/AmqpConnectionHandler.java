@@ -239,6 +239,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             case AmqpCommand.BasicAck ack -> handleAck(context, ack);
             case AmqpCommand.BasicReject reject -> handleReject(context, reject);
             case AmqpCommand.BasicNack nack -> handleNack(context, nack);
+            case AmqpCommand.ConfirmSelect confirmSelect -> handleConfirmSelect(context, confirmSelect);
             case AmqpCommand.ExchangeDeclare exchangeDeclare -> throw AmqpProtocolException.notImplemented(
                     "exchange.declare is not supported by the T03 default-exchange prototype",
                     exchangeDeclare.method().classId(), exchangeDeclare.method().methodId());
@@ -462,6 +463,11 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private void handleNack(ChannelHandlerContext context, AmqpCommand.BasicNack command) {
         AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
         broker.nack(session, command);
+    }
+
+    private void handleConfirmSelect(ChannelHandlerContext context, AmqpCommand.ConfirmSelect command) {
+        AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
+        broker.confirmSelect(session, command);
     }
 
     private void handleConnectionClose(ChannelHandlerContext context, AmqpCommand.ConnectionClose close) {

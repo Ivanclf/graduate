@@ -22,6 +22,8 @@ import static com.project.mq.protocol.AmqpCommand.ConnectionStart;
 import static com.project.mq.protocol.AmqpCommand.ConnectionStartOk;
 import static com.project.mq.protocol.AmqpCommand.ConnectionTune;
 import static com.project.mq.protocol.AmqpCommand.ConnectionTuneOk;
+import static com.project.mq.protocol.AmqpCommand.ConfirmSelect;
+import static com.project.mq.protocol.AmqpCommand.ConfirmSelectOk;
 import static com.project.mq.protocol.AmqpCommand.BasicAck;
 import static com.project.mq.protocol.AmqpCommand.BasicCancel;
 import static com.project.mq.protocol.AmqpCommand.BasicCancelOk;
@@ -136,6 +138,17 @@ class AmqpCommandCodecTest {
         assertPayload(hex("0028000A", "0000", "026578", "06", "646972656374", "02", "00000000"),
                 new ExchangeDeclare(1, 0, "ex", "direct",
                         false, true, false, false, false, Map.of()));
+    }
+
+    @Test
+    void confirmSelectAndOkUseTheAmqpClass85WireShapes() {
+        assertPayload(hex("0055000A", "00"), new ConfirmSelect(1, false));
+        assertPayload(hex("0055000A", "01"), new ConfirmSelect(2, true));
+        assertPayload(hex("0055000B"), new ConfirmSelectOk(1));
+        assertEquals(new ConfirmSelect(7, true),
+                AmqpCommandCodec.decode(AmqpCommandCodec.encode(new ConfirmSelect(7, true))));
+        assertEquals(new ConfirmSelectOk(7),
+                AmqpCommandCodec.decode(AmqpCommandCodec.encode(new ConfirmSelectOk(7))));
     }
 
     @Test

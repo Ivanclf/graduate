@@ -18,6 +18,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * Root directory for per-queue logs. AMQP queue names are arbitrary shortstr values, so
@@ -27,6 +29,7 @@ public final class LogStore implements AutoCloseable {
 
     /** Marker left in a queue directory while deletion is incomplete. */
     static final String DELETION_MARKER = ".deleting";
+    private static final Pattern QUEUE_DIRECTORY = Pattern.compile("q-[0-9a-f]{64}");
 
     private final Path root;
     private final LogConfig config;
@@ -81,6 +84,71 @@ public final class LogStore implements AutoCloseable {
                 deleteGeneration(queueName, false);
             }
         }
+    }
+
+    /**
+     * Persists a recovered durable queue's declaration. The queue generation's metadata
+     * is written through a forced temporary file and atomic rename before the declaration
+     * is acknowledged to the publisher. Re-registering an identical declaration is
+     * idempotent; changing flags or arguments of an existing generation is corruption,
+     * not a silent redeclaration. The root directory is forced on POSIX so a newly created
+     * queue directory entry is durable too.
+     */
+    public synchronized void registerDurableQueue(QueueDefinition definition) throws IOException {
+        ensureOpen();
+        Objects.requireNonNull(definition, "definition");
+        Path directory = queueDirectory(definition.name());
+        if (Files.exists(directory) && !Files.isDirectory(directory)) {
+            throw new IOException("durable queue path is not a directory: " + directory);
+        }
+        Files.createDirectories(directory);
+        Optional<QueueDefinition> existing = QueueMetadataFile.read(directory);
+        if (existing.isPresent() && !existing.get().equals(definition)) {
+            throw new CorruptedLogException("durable queue metadata disagrees with declaration for '"
+                    + definition.name() + "' in " + directory);
+        }
+        if (existing.isEmpty()) {
+            QueueMetadataFile.write(directory, definition);
+        }
+        AckCheckpointFile.forceDirectory(root);
+    }
+
+    /**
+     * Reads all authoritative durable queue declarations under this root. Metadata is
+     * optional only for directories that never became durable queues (for example a
+     * directly opened T05/T07 log); a present but malformed file, or one filed under a
+     * directory that is not the SHA-256 name of its declaration, fails recovery closed.
+     */
+    public synchronized List<QueueDefinition> durableQueueDefinitions() throws IOException {
+        ensureOpen();
+        List<Path> directories;
+        try (var paths = Files.list(root)) {
+            directories = paths.filter(Files::isDirectory)
+                    .filter(path -> QUEUE_DIRECTORY.matcher(path.getFileName().toString()).matches())
+                    .sorted()
+                    .toList();
+        }
+        List<QueueDefinition> definitions = new java.util.ArrayList<>();
+        for (Path directory : directories) {
+            Path marker = directory.resolve(DELETION_MARKER);
+            if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+                // A delete that was interrupted after its forced tombstone must finish,
+                // not resurrect the old declaration as a fresh empty queue on startup.
+                deleteGenerationAt(directory, false);
+                continue;
+            }
+            Optional<QueueDefinition> metadata = QueueMetadataFile.read(directory);
+            if (metadata.isEmpty()) {
+                continue;
+            }
+            QueueDefinition definition = metadata.get();
+            if (!queueDirectory(definition.name()).equals(directory.toAbsolutePath().normalize())) {
+                throw new CorruptedLogException("durable queue metadata name '" + definition.name()
+                        + "' does not match its hash directory " + directory.getFileName());
+            }
+            definitions.add(definition);
+        }
+        return List.copyOf(definitions);
     }
 
     /**
@@ -144,7 +212,10 @@ public final class LogStore implements AutoCloseable {
      * every file except the lock and marker is removed, then the marker is removed last.
      */
     private void deleteGeneration(String queueName, boolean createMarkerIfMissing) throws IOException {
-        Path directory = queueDirectory(queueName);
+        deleteGenerationAt(queueDirectory(queueName), createMarkerIfMissing);
+    }
+
+    private void deleteGenerationAt(Path directory, boolean createMarkerIfMissing) throws IOException {
         if (!Files.isDirectory(directory)) {
             return;
         }

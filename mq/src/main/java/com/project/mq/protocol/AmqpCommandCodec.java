@@ -166,6 +166,10 @@ public final class AmqpCommandCodec {
                 out.writeLong(c.deliveryTag());
                 out.writeBits(c.multiple(), c.requeue());
             }
+            case AmqpCommand.ConfirmSelect c -> out.writeBits(c.noWait());
+            case AmqpCommand.ConfirmSelectOk ignored -> {
+                // No arguments.
+            }
             case AmqpCommand.ExchangeDeclare c -> {
                 out.writeShort(c.ticket());
                 out.writeShortstr(c.exchange());
@@ -309,6 +313,9 @@ public final class AmqpCommandCodec {
                     yield new AmqpCommand.BasicNack(frame.channel(), deliveryTag,
                             bit(bits, 0), bit(bits, 1));
                 }
+                case CONFIRM_SELECT -> new AmqpCommand.ConfirmSelect(frame.channel(),
+                        bit(in.readBits(1), 0));
+                case CONFIRM_SELECT_OK -> new AmqpCommand.ConfirmSelectOk(frame.channel());
                 case EXCHANGE_DECLARE -> {
                     int ticket = in.readUnsignedShort();
                     String exchange = in.readShortstr();

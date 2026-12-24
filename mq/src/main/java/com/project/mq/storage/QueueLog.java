@@ -72,6 +72,7 @@ public final class QueueLog implements AutoCloseable {
     private final FileChannel lockChannel;
     private final List<Segment> segments = new ArrayList<>();
     private final AckRanges acknowledged = new AckRanges();
+    private final AckRanges deliveryAttempts = new AckRanges();
     private final List<Segment> obsoleteSegments = new ArrayList<>();
     private final RecoveryReport recoveryReport;
     private FileLock writerLock;
@@ -106,11 +107,16 @@ public final class QueueLog implements AutoCloseable {
                 this.reclaimedThrough = checkpoint.reclaimedThrough();
                 this.acknowledged.addAll(checkpoint.acknowledgedRanges());
             }
-            Recovery recovery = recover(checkpoint);
+            DeliveryCheckpoint deliveryCheckpoint = DeliveryCheckpointFile.read(this.directory).orElse(null);
+            Recovery recovery = recover(checkpoint, deliveryCheckpoint);
             this.segments.addAll(recovery.segments());
             this.nextSequence = recovery.nextSequence();
             this.recoveryReport = recovery.report();
             this.active = recovery.active();
+            if (deliveryCheckpoint != null) {
+                this.deliveryAttempts.addAll(deliveryCheckpoint.deliveryAttempts());
+                this.deliveryAttempts.removeBelow(reclaimedThrough);
+            }
             if (this.active != null) {
                 this.active.appendChannel = FileChannel.open(this.active.dataPath,
                         StandardOpenOption.READ, StandardOpenOption.WRITE);
@@ -335,6 +341,63 @@ public final class QueueLog implements AutoCloseable {
     }
 
     /**
+     * Forces every dirty data segment and, on POSIX, the queue directory entry. Publisher
+     * confirms for durable messages and delivery-attempt snapshots both use this stronger
+     * boundary so a newly created segment cannot disappear before the state that references
+     * it. Windows has no directory fsync; the NTFS metadata boundary remains documented.
+     */
+    public synchronized void forceDataAndDirectory() throws IOException {
+        ensureOpen();
+        ensureNotPoisoned();
+        forceData();
+        AckCheckpointFile.forceDirectory(directory);
+    }
+
+    /**
+     * Makes the fact that a manual-ack delivery was attempted durable before the broker
+     * sends it. This only affects the {@code redelivered} flag after recovery: it is not
+     * an acknowledgement and does not reclaim data. The snapshot is written only after all
+     * data through {@link #nextSequence()} and the directory have been forced; a failed
+     * write leaves the in-memory flag unchanged and propagates so the caller must not send
+     * the message. Once recorded, the operation is idempotent until the sequence is
+     * acknowledged or reclaimed.
+     */
+    public synchronized void recordDeliveryAttempt(long sequence) throws IOException {
+        ensureOpen();
+        ensureNotPoisoned();
+        if (sequence < 0 || sequence >= nextSequence) {
+            throw new IllegalArgumentException("delivery attempt sequence " + sequence
+                    + " is outside [0, " + nextSequence + ")");
+        }
+        completePendingAckWork();
+        if (sequence < reclaimedThrough) {
+            throw new IllegalArgumentException("delivery attempt sequence " + sequence
+                    + " has already been acknowledged and reclaimed");
+        }
+        if (acknowledged.contains(sequence)) {
+            throw new IllegalArgumentException("delivery attempt sequence " + sequence
+                    + " is already acknowledged");
+        }
+        if (deliveryAttempts.contains(sequence)) {
+            return;
+        }
+        AckRanges nextAttempts = deliveryAttempts.copy();
+        nextAttempts.add(sequence);
+        DeliveryCheckpoint snapshot = new DeliveryCheckpoint(nextSequence, nextAttempts.ranges());
+        forceDataAndDirectory();
+        DeliveryCheckpointFile.write(directory, snapshot);
+        deliveryAttempts.add(sequence);
+    }
+
+    /** True for a retained sequence whose manual-ack delivery was durably attempted before. */
+    public synchronized boolean wasDeliveryAttempted(long sequence) {
+        if (sequence < reclaimedThrough || sequence >= nextSequence) {
+            return false;
+        }
+        return deliveryAttempts.contains(sequence);
+    }
+
+    /**
      * Marks one persisted message sequence as acknowledged and installs an atomic
      * acknowledgement checkpoint. Acknowledgement is idempotent: a sequence below the
      * reclaimed low watermark is already acknowledged, while an unassigned sequence is
@@ -424,6 +487,7 @@ public final class QueueLog implements AutoCloseable {
             if (snapshotBase > reclaimedThrough) {
                 reclaimedThrough = snapshotBase;
                 acknowledged.removeBelow(snapshotBase);
+                deliveryAttempts.removeBelow(reclaimedThrough);
                 IOException detachFailure = detachObsoleteSegments(snapshotBase);
                 if (detachFailure != null) {
                     try {
@@ -714,12 +778,14 @@ public final class QueueLog implements AutoCloseable {
         return found;
     }
 
-    private Recovery recover(AckCheckpoint checkpoint) throws IOException {
+    private Recovery recover(AckCheckpoint checkpoint, DeliveryCheckpoint deliveryCheckpoint)
+            throws IOException {
         long checkpointBase = checkpoint == null ? 0 : checkpoint.reclaimedThrough();
         long checkpointNext = checkpoint == null ? 0 : checkpoint.nextSequence();
         // A temp file is never authoritative. Remove whatever a crash left behind; the
         // previous or the atomically installed target checkpoint is the whole truth.
         Files.deleteIfExists(AckCheckpointFile.temporaryPath(directory));
+        Files.deleteIfExists(DeliveryCheckpointFile.temporaryPath(directory));
         List<Path> paths = new ArrayList<>();
         try (Stream<Path> files = Files.list(directory)) {
             files.filter(Files::isRegularFile)
@@ -768,6 +834,10 @@ public final class QueueLog implements AutoCloseable {
         if (checkpoint != null && recoveredNext < checkpointNext) {
             throw new CorruptedLogException("acknowledgement checkpoint records next sequence "
                     + checkpointNext + " but the retained log ends at " + recoveredNext);
+        }
+        if (deliveryCheckpoint != null && deliveryCheckpoint.nextSequence() > recoveredNext) {
+            throw new CorruptedLogException("delivery checkpoint records next sequence "
+                    + deliveryCheckpoint.nextSequence() + " but the retained log ends at " + recoveredNext);
         }
 
         // Validation passed. A checkpoint below this low watermark authorises only fully

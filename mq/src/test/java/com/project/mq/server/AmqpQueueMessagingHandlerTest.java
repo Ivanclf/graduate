@@ -25,6 +25,8 @@ import com.project.mq.protocol.AmqpCommand.ConnectionCloseOk;
 import com.project.mq.protocol.AmqpCommand.ConnectionOpen;
 import com.project.mq.protocol.AmqpCommand.ConnectionStartOk;
 import com.project.mq.protocol.AmqpCommand.ConnectionTuneOk;
+import com.project.mq.protocol.AmqpCommand.ConfirmSelect;
+import com.project.mq.protocol.AmqpCommand.ConfirmSelectOk;
 import com.project.mq.protocol.AmqpCommand.ExchangeDeclare;
 import com.project.mq.protocol.AmqpCommand.QueueDeclare;
 import com.project.mq.protocol.AmqpCommand.QueueDeclareOk;
@@ -68,6 +70,31 @@ class AmqpQueueMessagingHandlerTest {
     private static final byte[] PLAIN_GUEST = new byte[]{
             0x00, 'g', 'u', 'e', 's', 't', 0x00, 'g', 'u', 'e', 's', 't'
     };
+
+    @Test
+    void confirmSelectOverTheRealHandlerAcknowledgesEachPublishWithItsChannelOrdinal() {
+        EmbeddedChannel channel = openConnection();
+        try {
+            send(channel, new QueueDeclare(1, 0, "confirms", false, false, false, false, false, Map.of()));
+            expect(channel, QueueDeclareOk.class);
+            send(channel, new ConfirmSelect(1, false));
+            assertEquals(new ConfirmSelectOk(1), expect(channel, ConfirmSelectOk.class));
+
+            publish(channel, "confirms", "first", basicHeader(5, new byte[]{0, 0}));
+            assertEquals(new BasicAck(1, 1, false), expect(channel, BasicAck.class));
+            publish(channel, "confirms", "second", basicHeader(6, new byte[]{0, 0}));
+            assertEquals(new BasicAck(1, 2, false), expect(channel, BasicAck.class));
+
+            send(channel, new ConfirmSelect(1, true));
+            send(channel, new ConfirmSelect(1, false));
+            assertEquals(new ConfirmSelectOk(1), expect(channel, ConfirmSelectOk.class),
+                    "no-wait suppresses only its own select-ok and does not reset delivery tags");
+            publish(channel, "confirms", "third", basicHeader(5, new byte[]{0, 0}));
+            assertEquals(new BasicAck(1, 3, false), expect(channel, BasicAck.class));
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
 
     @Test
     void queueDeclareReportsCountsValidatesFlagsAndPurgeDeleteOperateOnReadyMessages() {

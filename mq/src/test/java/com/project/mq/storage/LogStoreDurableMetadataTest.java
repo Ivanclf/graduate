@@ -1,0 +1,130 @@
+package com.project.mq.storage;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class LogStoreDurableMetadataTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void durableDefinitionSurvivesReopenWithArgumentsAndFlagsWithoutOpeningTheLog() throws Exception {
+        Path root = tempDir.resolve("metadata-roundtrip");
+        Map<String, Object> nested = new LinkedHashMap<>();
+        nested.put("enabled", true);
+        nested.put("label", "nested-value");
+        nested.put("count", 7L);
+        Map<String, Object> arguments = new LinkedHashMap<>();
+        arguments.put("x-max-length", 10L);
+        arguments.put("x-custom", Map.copyOf(nested));
+        arguments.put("x-ratio", 3);
+        QueueDefinition definition = new QueueDefinition("订单.events", false, false, arguments);
+
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            assertTrue(store.durableQueueDefinitions().isEmpty());
+            store.registerDurableQueue(definition);
+            assertEquals(List.of(definition), store.durableQueueDefinitions());
+            Path directory = store.queueDirectory(definition.name());
+            assertTrue(Files.isRegularFile(directory.resolve(QueueMetadataFile.FILE_NAME)));
+            assertFalse(Files.exists(directory.resolve(QueueMetadataFile.TEMP_FILE_NAME)));
+            assertFalse(Files.exists(directory.resolve(".lock")),
+                    "registering metadata must not open a queue writer as a side effect");
+        }
+
+        try (LogStore reopened = new LogStore(root, LogConfig.defaults())) {
+            assertEquals(List.of(definition), reopened.durableQueueDefinitions());
+            reopened.registerDurableQueue(definition);
+            assertEquals(List.of(definition), reopened.durableQueueDefinitions(),
+                    "re-registering the exact same durable declaration is idempotent");
+        }
+    }
+
+    @Test
+    void conflictingOrCorruptMetadataFailsClosedInsteadOfAdoptingAnotherGeneration() throws Exception {
+        Path root = tempDir.resolve("metadata-corruption");
+        QueueDefinition definition = new QueueDefinition("jobs", false, false, Map.of("x-queue-type", "classic"));
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            store.registerDurableQueue(definition);
+            assertThrows(CorruptedLogException.class, () -> store.registerDurableQueue(
+                    new QueueDefinition("jobs", true, false, Map.of())),
+                    "a cached durable declaration cannot silently change its recovered attributes");
+
+            Path metadata = store.queueDirectory("jobs").resolve(QueueMetadataFile.FILE_NAME);
+            byte[] encoded = Files.readAllBytes(metadata);
+            encoded[encoded.length - 1] ^= 0x3C;
+            Files.write(metadata, encoded);
+            CorruptedLogException damaged = assertThrows(CorruptedLogException.class,
+                    store::durableQueueDefinitions);
+            assertTrue(damaged.getMessage().contains("invalid queue metadata"), damaged.getMessage());
+            Files.write(metadata, java.util.Arrays.copyOf(encoded, encoded.length - 1));
+            assertThrows(CorruptedLogException.class, store::durableQueueDefinitions);
+        }
+    }
+
+    @Test
+    void metadataCopiedUnderANonMatchingHashDirectoryIsRejected() throws Exception {
+        Path root = tempDir.resolve("metadata-misplaced");
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            QueueDefinition definition = new QueueDefinition("real.queue", false, false, Map.of());
+            store.registerDurableQueue(definition);
+            Path source = store.queueDirectory(definition.name()).resolve(QueueMetadataFile.FILE_NAME);
+            Path wrongDirectory = store.queueDirectory("other.queue");
+            Files.createDirectories(wrongDirectory);
+            Files.copy(source, wrongDirectory.resolve(QueueMetadataFile.FILE_NAME));
+            CorruptedLogException misplaced = assertThrows(CorruptedLogException.class,
+                    store::durableQueueDefinitions);
+            assertTrue(misplaced.getMessage().contains("does not match"), misplaced.getMessage());
+        }
+    }
+
+    @Test
+    void temporaryQueueMetadataIsIgnoredWhileThePreviousAuthoritativeFileSurvives() throws Exception {
+        Path root = tempDir.resolve("metadata-temp");
+        QueueDefinition definition = new QueueDefinition("stable.queue", false, false, Map.of());
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            store.registerDurableQueue(definition);
+            Files.write(store.queueDirectory(definition.name()).resolve(QueueMetadataFile.TEMP_FILE_NAME),
+                    new byte[]{9, 8, 7});
+            assertEquals(List.of(definition), store.durableQueueDefinitions());
+        }
+    }
+
+    @Test
+    void pendingDeletionIsFinishedInsteadOfResurrectingTheQueueOnRecoveryScan() throws Exception {
+        Path root = tempDir.resolve("metadata-pending-delete");
+        QueueDefinition definition = new QueueDefinition("deleted.queue", false, false, Map.of());
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            store.registerDurableQueue(definition);
+            Path directory = store.queueDirectory(definition.name());
+            Files.writeString(directory.resolve("unfinished.log"), "orphaned generation");
+            Files.writeString(directory.resolve(LogStore.DELETION_MARKER), "tombstone");
+            assertEquals(List.of(), store.durableQueueDefinitions(),
+                    "a durable queue whose deletion already wrote its tombstone must not recover");
+            try (var files = Files.list(directory)) {
+                assertEquals(List.of(".lock"), files.map(path -> path.getFileName().toString()).toList(),
+                        "pending deletion finishes only with the lock inode retained");
+            }
+
+            // Even if metadata was unlinked before a crash, the tombstone alone is enough
+            // to authorize completion when the hash directory is scanned at startup.
+            Files.writeString(directory.resolve("unfinished.log"), "orphaned generation");
+            Files.writeString(directory.resolve(LogStore.DELETION_MARKER), "tombstone");
+            assertEquals(List.of(), store.durableQueueDefinitions());
+            try (var files = Files.list(directory)) {
+                assertEquals(List.of(".lock"), files.map(path -> path.getFileName().toString()).toList());
+            }
+        }
+    }
+}
