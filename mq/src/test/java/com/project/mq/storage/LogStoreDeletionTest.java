@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -256,6 +257,72 @@ class LogStoreDeletionTest {
                 "an unopened queue with a non-regular marker must not be cleaned through");
         assertTrue(Files.isDirectory(marker));
         assertEquals("still here", Files.readString(marker.resolve("sentinel")));
+    }
+
+    @Test
+    void deletingThroughACachedQueueLogRejectsANonRegularMarkerBeforeWriting() throws Exception {
+        Path root = tempDir.resolve("cached-delete-nonregular-marker");
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            QueueLog live = store.openQueue("orders");
+            live.append(message(11));
+            live.forceData();
+            Path directory = store.queueDirectory("orders");
+            Path log = directory.resolve("00000000000000000000.log");
+            byte[] logBefore = Files.readAllBytes(log);
+            Path marker = directory.resolve(".deleting");
+            Files.createDirectory(marker);
+            Files.writeString(marker.resolve("sentinel"), "keep");
+
+            CorruptedLogException failure = assertThrows(CorruptedLogException.class,
+                    () -> store.deleteQueue("orders"),
+                    "a cached QueueLog must validate the marker before attempting to write it");
+            assertTrue(failure.getMessage().contains("deletion marker"), failure.getMessage());
+
+            assertSame(live, store.openQueue("orders"),
+                    "a rejected delete must leave the live cached log reachable");
+            assertArrayEquals(logBefore, Files.readAllBytes(log));
+            assertEquals(1, live.append(message(12)),
+                    "the rejected delete must not close or otherwise damage the live queue");
+            assertTrue(Files.isDirectory(marker));
+            assertEquals("keep", Files.readString(marker.resolve("sentinel")));
+        }
+    }
+
+    @Test
+    void cachedDeletionAndMarkerWriteRefuseASymbolicLinkMarker() throws Exception {
+        Path root = tempDir.resolve("cached-delete-symlink-marker");
+        try (LogStore store = new LogStore(root, LogConfig.defaults())) {
+            QueueLog live = store.openQueue("orders");
+            live.append(message(13));
+            live.forceData();
+            Path directory = store.queueDirectory("orders");
+            Path target = tempDir.resolve("symlink-target");
+            byte[] targetBefore = "not a tombstone".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(target, targetBefore);
+            Path marker = directory.resolve(".deleting");
+            try {
+                Files.createSymbolicLink(marker, target);
+            } catch (IOException | UnsupportedOperationException | SecurityException unavailable) {
+                org.junit.jupiter.api.Assumptions.assumeTrue(false,
+                        "symbolic links are unavailable in this environment: " + unavailable);
+                return;
+            }
+
+            CorruptedLogException failure = assertThrows(CorruptedLogException.class,
+                    () -> store.deleteQueue("orders"));
+            assertTrue(failure.getMessage().contains("deletion marker"), failure.getMessage());
+            assertSame(live, store.openQueue("orders"),
+                    "a symlink marker must not remove the live cached queue from the store");
+            assertTrue(Files.isSymbolicLink(marker));
+            assertArrayEquals(targetBefore, Files.readAllBytes(target),
+                    "validating a symlink marker must not write through it");
+
+            assertThrows(IOException.class, () -> LogStore.writeDeletionMarker(directory),
+                    "opening the marker must not follow a symbolic link");
+            assertArrayEquals(targetBefore, Files.readAllBytes(target),
+                    "a failed marker write must leave the link target untouched");
+            assertEquals(1, live.append(message(14)));
+        }
     }
 
     private static MessageContent message(int seed) {

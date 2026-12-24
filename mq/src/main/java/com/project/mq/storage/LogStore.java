@@ -208,7 +208,7 @@ public final class LogStore implements AutoCloseable {
     static void writeDeletionMarker(Path directory) throws IOException {
         Path marker = directory.resolve(DELETION_MARKER);
         try (FileChannel markerChannel = FileChannel.open(marker,
-                StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
             try {
                 markerChannel.force(true);
             } catch (IOException forceFailure) {
