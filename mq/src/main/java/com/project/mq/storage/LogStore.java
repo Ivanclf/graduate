@@ -108,8 +108,8 @@ public final class LogStore implements AutoCloseable {
         if (Files.exists(directory.resolve(DELETION_MARKER), LinkOption.NOFOLLOW_LINKS)) {
             deleteGenerationAt(directory, false);
         }
-        Optional<QueueMetadataFile.StoredMetadata> existing = QueueMetadataFile.readMetadata(directory);
-        if (existing.isPresent() && !existing.get().definition().equals(definition)) {
+        Optional<QueueDefinition> existing = QueueMetadataFile.read(directory);
+        if (existing.isPresent() && !existing.get().equals(definition)) {
             throw new CorruptedLogException("durable queue metadata disagrees with declaration for '"
                     + definition.name() + "' in " + directory);
         }
@@ -125,43 +125,39 @@ public final class LogStore implements AutoCloseable {
     }
 
     /**
-     * Persists that a durable auto-delete queue has actually had a consumer. The bit is
-     * written atomically before the broker acknowledges the consumer; on restart such a
-     * queue is not resurrected, whereas an auto-delete queue that never had a consumer is.
+     * Persists that a durable auto-delete queue has actually had a consumer. The fact is
+     * kept in a separate CRC-protected lifecycle side-car so queue.meta remains readable
+     * by older binaries and its declaration equality is unchanged.
      */
     public synchronized void markDurableQueueHadConsumer(String queueName) throws IOException {
         ensureOpen();
         Objects.requireNonNull(queueName, "queueName");
         Path directory = queueDirectory(queueName);
-        QueueMetadataFile.StoredMetadata metadata = QueueMetadataFile.readMetadata(directory)
+        QueueDefinition definition = QueueMetadataFile.read(directory)
                 .orElseThrow(() -> new IOException("durable queue metadata is missing for '" + queueName + "'"));
-        if (!metadata.definition().name().equals(queueName)) {
+        if (!definition.name().equals(queueName)) {
             throw new CorruptedLogException("durable queue metadata name '"
-                    + metadata.definition().name() + "' does not match queue '" + queueName + "'");
+                    + definition.name() + "' does not match queue '" + queueName + "'");
         }
-        if (metadata.hadConsumer()) {
-            return;
-        }
-        QueueMetadataFile.write(directory, new QueueMetadataFile.StoredMetadata(
-                metadata.definition(), true));
+        QueueLifecycleFile.writeHadConsumer(directory);
     }
 
     /**
-     * True only when the durable queue metadata says a consumer was durably registered.
-     * Legacy version-1 metadata has no such bit and returns false, preferring to keep a
-     * queue over deleting it on an unknown historical lifecycle.
+     * True only when the durable queue lifecycle side-car records a consumer. Missing
+     * side-car state (including directories written by older binaries) returns false,
+     * preferring to keep a queue over deleting it on an unknown historical lifecycle.
      */
     public synchronized boolean durableQueueHadConsumer(String queueName) throws IOException {
         ensureOpen();
         Objects.requireNonNull(queueName, "queueName");
         Path directory = queueDirectory(queueName);
-        QueueMetadataFile.StoredMetadata metadata = QueueMetadataFile.readMetadata(directory)
+        QueueDefinition definition = QueueMetadataFile.read(directory)
                 .orElseThrow(() -> new IOException("durable queue metadata is missing for '" + queueName + "'"));
-        if (!metadata.definition().name().equals(queueName)) {
+        if (!definition.name().equals(queueName)) {
             throw new CorruptedLogException("durable queue metadata name '"
-                    + metadata.definition().name() + "' does not match queue '" + queueName + "'");
+                    + definition.name() + "' does not match queue '" + queueName + "'");
         }
-        return metadata.hadConsumer();
+        return QueueLifecycleFile.hadConsumer(directory);
     }
 
     /**
@@ -188,7 +184,7 @@ public final class LogStore implements AutoCloseable {
                 deleteGenerationAt(directory, false);
                 continue;
             }
-            Optional<QueueMetadataFile.StoredMetadata> metadata = QueueMetadataFile.readMetadata(directory);
+            Optional<QueueDefinition> metadata = QueueMetadataFile.read(directory);
             if (metadata.isEmpty()) {
                 if (hasGenerationWithoutMetadata(directory)) {
                     throw new CorruptedLogException("queue.meta is missing for non-empty durable queue generation in "
@@ -196,7 +192,7 @@ public final class LogStore implements AutoCloseable {
                 }
                 continue;
             }
-            QueueDefinition definition = metadata.get().definition();
+            QueueDefinition definition = metadata.get();
             if (!queueDirectory(definition.name()).equals(directory.toAbsolutePath().normalize())) {
                 throw new CorruptedLogException("durable queue metadata name '" + definition.name()
                         + "' does not match its hash directory " + directory.getFileName());

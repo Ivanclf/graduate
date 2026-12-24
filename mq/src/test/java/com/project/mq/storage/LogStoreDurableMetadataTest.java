@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.zip.CRC32C;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -231,7 +232,7 @@ class LogStoreDurableMetadataTest {
     }
 
     @Test
-    void versionOneMetadataRemainsReadableAsNotYetConsumedAndUpgradesOnLifecycleWrite() throws Exception {
+    void versionOneMetadataRemainsByteIdenticalWhenTheLifecycleSidecarIsWritten() throws Exception {
         Path root = tempDir.resolve("v1-compatible");
         QueueDefinition definition = new QueueDefinition("legacy.auto", false, true, Map.of("x-tag", "old"));
         try (LogStore store = new LogStore(root, LogConfig.defaults())) {
@@ -249,13 +250,16 @@ class LogStoreDurableMetadataTest {
             crc.update(encoded.array(), 0, encoded.position());
             encoded.putInt((int) crc.getValue());
             Files.write(directory.resolve(QueueMetadataFile.FILE_NAME), encoded.array());
+            byte[] originalMetadata = encoded.array();
 
             assertEquals(List.of(definition), store.durableQueueDefinitions());
             assertFalse(store.durableQueueHadConsumer(definition.name()));
             store.markDurableQueueHadConsumer(definition.name());
             assertTrue(store.durableQueueHadConsumer(definition.name()));
-            assertEquals(2, ByteBuffer.wrap(Files.readAllBytes(
-                    directory.resolve(QueueMetadataFile.FILE_NAME))).getInt(4));
+            assertArrayEquals(originalMetadata, Files.readAllBytes(
+                    directory.resolve(QueueMetadataFile.FILE_NAME)),
+                    "the stable version-1 declaration file must remain readable by older binaries");
+            assertTrue(Files.isRegularFile(directory.resolve(QueueLifecycleFile.FILE_NAME)));
         }
     }
 

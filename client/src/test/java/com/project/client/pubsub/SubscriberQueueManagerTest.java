@@ -7,6 +7,7 @@ import org.springframework.amqp.core.Exchange;
 import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.core.QueueInformation;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -469,6 +470,24 @@ class SubscriberQueueManagerTest {
         assertThrows(IllegalStateException.class, () -> manager.register("bob"));
         assertFalse(admin.operationsSnapshot().stream().anyMatch(op -> op.endsWith(".bob")));
         manager.close();
+    }
+
+    @Test
+    void perSubscriberLocksAreReferenceCountedAndRemovedAfterUse() throws Exception {
+        SubscriberQueueManager manager = new SubscriberQueueManager(new InMemoryAmqpAdmin(), "orders");
+        for (int i = 0; i < 1_000; i++) {
+            String id = "subscriber-" + i;
+            manager.register(id);
+            assertTrue(manager.unregister(id));
+        }
+        for (int i = 0; i < 1_000; i++) {
+            assertFalse(manager.unregister("unknown-" + i));
+            assertFalse(manager.forget("unknown-" + i));
+        }
+        Field locks = SubscriberQueueManager.class.getDeclaredField("subscriberLocks");
+        locks.setAccessible(true);
+        assertTrue(((Map<?, ?>) locks.get(manager)).isEmpty(),
+                "lock references must not accumulate for long-lived managers or unknown IDs");
     }
 
     private static <T> T await(Future<T> future, String failureMessage) throws Exception {

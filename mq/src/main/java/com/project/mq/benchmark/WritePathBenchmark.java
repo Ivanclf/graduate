@@ -8,6 +8,7 @@ import com.project.mq.storage.QueueLog;
 import com.project.mq.storage.RecoveryReport;
 
 import java.io.IOException;
+import java.io.BufferedWriter;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -113,10 +114,12 @@ public final class WritePathBenchmark {
 
         StringBuilder rawCsv = new StringBuilder(RAW_HEADER).append('\n');
         StringBuilder summaryCsv = new StringBuilder(SUMMARY_HEADER).append('\n');
-        StringBuilder latencySamples = new StringBuilder("strategy,parameter,round,latency_index,latency_ns\n");
         System.out.printf(Locale.ROOT, "T06 benchmark label=%s rounds=%d appendsPerProducer=%d bodyBytes=%d%n",
                 label, rounds, appendsPerProducer, BODY_BYTES);
-        try {
+        try (BufferedWriter latencySamples = Files.newBufferedWriter(
+                outputDirectory.resolve("latency-samples.csv"), StandardCharsets.UTF_8)) {
+            latencySamples.write("strategy,parameter,round,latency_index,latency_ns");
+            latencySamples.newLine();
             for (Variant variant : VARIANTS) {
                 Path warmupDirectory = session.resolve("warmup-" + variant.id());
                 RunResult warmup = execute(warmupDirectory, variant, appendsPerProducer, message);
@@ -138,7 +141,7 @@ public final class WritePathBenchmark {
                     RoundRow row = new RoundRow(round, result, statistics, throughput(result));
                     rows.add(row);
                     rawCsv.append(rawRow(row)).append('\n');
-                    appendLatencySamples(latencySamples, variant, round, result.latenciesNs);
+                    writeLatencySamples(latencySamples, variant, round, result.latenciesNs);
                     System.out.printf(Locale.ROOT,
                             "ROUND strategy=%s parameter=%d round=%d messages=%d fsync=%d "
                                     + "throughput_msg_s=%.1f p50_ms=%.4f p99_ms=%.4f max_ms=%.4f%n",
@@ -150,7 +153,6 @@ public final class WritePathBenchmark {
 
             Files.writeString(outputDirectory.resolve("raw-rounds.csv"), rawCsv);
             Files.writeString(outputDirectory.resolve("summary.csv"), summaryCsv);
-            Files.writeString(outputDirectory.resolve("latency-samples.csv"), latencySamples);
             Files.writeString(outputDirectory.resolve("metadata.txt"), metadata(label, rounds, appendsPerProducer));
             System.out.println("SUMMARY_BEGIN");
             System.out.print(summaryCsv);
@@ -445,14 +447,19 @@ public final class WritePathBenchmark {
                 decimal(statistics.p99Ms(), 4), decimal(statistics.maxMs(), 4));
     }
 
-    private static void appendLatencySamples(StringBuilder out, Variant variant, int round,
-                                             long[] latenciesNs) {
+    private static void writeLatencySamples(BufferedWriter out, Variant variant, int round,
+                                             long[] latenciesNs) throws IOException {
         for (int index = 0; index < latenciesNs.length; index++) {
-            out.append(variant.strategy()).append(',')
-                    .append(variant.parameter).append(',')
-                    .append(round).append(',')
-                    .append(index).append(',')
-                    .append(latenciesNs[index]).append('\n');
+            out.write(variant.strategy());
+            out.write(',');
+            out.write(Integer.toString(variant.parameter));
+            out.write(',');
+            out.write(Integer.toString(round));
+            out.write(',');
+            out.write(Integer.toString(index));
+            out.write(',');
+            out.write(Long.toString(latenciesNs[index]));
+            out.newLine();
         }
     }
 
@@ -532,8 +539,9 @@ public final class WritePathBenchmark {
                 "indexIntervalBytes=" + INDEX_INTERVAL_BYTES,
                 "variants=" + VARIANTS.stream().map(Variant::id).toList(),
                 "gitCommit=" + (gitCommit == null ? "unavailable" : gitCommit),
-                "gitWorktreeDirty=" + (gitStatus == null ? "unavailable" : !gitStatus.isEmpty()),
+                "gitTrackedDirty=" + (gitStatus == null ? "unavailable" : !gitStatus.isEmpty()),
                 "benchmarkClassSha256=" + classSha256(),
+                "benchmarkClassSha256Scope=WritePathBenchmark.class only; tracked source revision is gitCommit plus gitTrackedDirty",
                 "latencySamples=latency-samples.csv; one latency_ns row per message per round",
                 "fsyncCalls=instrumented QueueLog.forceData FileChannel.force(true) invocation count; not an OS syscall trace",
                 "forceCall=FileChannel.force(true) on dirty data segments",
@@ -551,16 +559,20 @@ public final class WritePathBenchmark {
             command[0] = "git";
             System.arraycopy(arguments, 0, command, 1, arguments.length);
             Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
-            byte[] output = process.getInputStream().readAllBytes();
-            if (!process.waitFor(5, TimeUnit.SECONDS) || process.exitValue() != 0) {
+            if (!process.waitFor(5, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
+                process.waitFor(1, TimeUnit.SECONDS);
+                return null;
+            }
+            byte[] output = process.getInputStream().readAllBytes();
+            if (process.exitValue() != 0) {
                 return null;
             }
             return new String(output, StandardCharsets.UTF_8).trim();
-        } catch (IOException | InterruptedException unavailable) {
-            if (unavailable instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+        } catch (InterruptedException unavailable) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (IOException unavailable) {
             return null;
         }
     }

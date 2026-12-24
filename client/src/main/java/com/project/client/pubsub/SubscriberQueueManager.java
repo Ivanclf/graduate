@@ -5,12 +5,12 @@ import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.core.QueueBuilder;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
@@ -59,7 +59,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
     private final String instanceId;
     private final Map<String, SubscriberQueue> subscribers = new LinkedHashMap<>();
     private final Map<String, SubscriberQueue> pendingDeclarations = new LinkedHashMap<>();
-    private final Map<String, ReentrantLock> subscriberLocks = new ConcurrentHashMap<>();
+    private final Map<String, LockRef> subscriberLocks = new HashMap<>();
     private final ReentrantLock closeLock = new ReentrantLock();
     private boolean closed;
 
@@ -93,8 +93,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
             throw new IllegalArgumentException(
                     "subscriberId must match [A-Za-z0-9_-]{1,64}: " + subscriberId);
         }
-        ReentrantLock subscriberLock = lockFor(subscriberId);
-        subscriberLock.lock();
+        LockRef subscriberLock = acquireLock(subscriberId);
         try {
             String queueName;
             SubscriberQueue subscriber;
@@ -130,7 +129,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
             }
             return subscriber;
         } finally {
-            subscriberLock.unlock();
+            releaseLock(subscriberId, subscriberLock);
         }
     }
 
@@ -155,8 +154,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
         if (subscriberId == null) {
             return false;
         }
-        ReentrantLock subscriberLock = lockFor(subscriberId);
-        subscriberLock.lock();
+        LockRef subscriberLock = acquireLock(subscriberId);
         try {
             SubscriberQueue subscriber;
             synchronized (this) {
@@ -175,7 +173,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
             }
             return true;
         } finally {
-            subscriberLock.unlock();
+            releaseLock(subscriberId, subscriberLock);
         }
     }
 
@@ -191,8 +189,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
         if (subscriberId == null) {
             return false;
         }
-        ReentrantLock subscriberLock = lockFor(subscriberId);
-        subscriberLock.lock();
+        LockRef subscriberLock = acquireLock(subscriberId);
         try {
             synchronized (this) {
                 boolean active = subscribers.remove(subscriberId) != null;
@@ -200,7 +197,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
                 return active || pending;
             }
         } finally {
-            subscriberLock.unlock();
+            releaseLock(subscriberId, subscriberLock);
         }
     }
 
@@ -245,8 +242,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
     }
 
     private void deletePending(String subscriberId) {
-        ReentrantLock subscriberLock = lockFor(subscriberId);
-        subscriberLock.lock();
+        LockRef subscriberLock = acquireLock(subscriberId);
         try {
             SubscriberQueue pending;
             synchronized (this) {
@@ -265,12 +261,36 @@ public final class SubscriberQueueManager implements AutoCloseable {
                 pendingDeclarations.remove(subscriberId);
             }
         } finally {
-            subscriberLock.unlock();
+            releaseLock(subscriberId, subscriberLock);
         }
     }
 
-    private ReentrantLock lockFor(String subscriberId) {
-        return subscriberLocks.computeIfAbsent(subscriberId, ignored -> new ReentrantLock());
+    /**
+     * Reference-counted per-subscriber locks: a waiting thread holds a reference before
+     * blocking, so an entry is removed only after the last owner/waiters has released it.
+     */
+    private LockRef acquireLock(String subscriberId) {
+        LockRef reference;
+        synchronized (this) {
+            reference = subscriberLocks.computeIfAbsent(subscriberId, ignored -> new LockRef());
+            reference.users++;
+        }
+        reference.lock.lock();
+        return reference;
+    }
+
+    private void releaseLock(String subscriberId, LockRef reference) {
+        synchronized (this) {
+            if (--reference.users == 0) {
+                subscriberLocks.remove(subscriberId, reference);
+            }
+        }
+        reference.lock.unlock();
+    }
+
+    private static final class LockRef {
+        private final ReentrantLock lock = new ReentrantLock();
+        private int users;
     }
 
     private static RuntimeException recordFailure(RuntimeException failure, RuntimeException error) {

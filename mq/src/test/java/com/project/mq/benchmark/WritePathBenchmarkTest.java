@@ -48,7 +48,7 @@ class WritePathBenchmarkTest {
         assertTrue(metadata.contains("fixed batches timestamp each message when it enters the batch"),
                 "fixed-batch latency must be defined from per-message handoff, not after the batch is collected");
         assertTrue(metadata.contains("gitCommit="));
-        assertTrue(metadata.contains("gitWorktreeDirty="));
+        assertTrue(metadata.contains("gitTrackedDirty="));
         assertTrue(metadata.contains("benchmarkClassSha256="));
         assertTrue(metadata.contains("latencySamples=latency-samples.csv"));
         assertTrue(metadata.contains("fsyncCalls=instrumented QueueLog.forceData"));

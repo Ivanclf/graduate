@@ -4,7 +4,9 @@ import com.project.mq.protocol.AmqpCommand;
 import com.project.mq.protocol.AmqpCommand.BasicConsume;
 import com.project.mq.protocol.AmqpCommand.BasicGet;
 import com.project.mq.protocol.AmqpCommand.BasicGetOk;
+import com.project.mq.protocol.AmqpCommand.BasicDeliver;
 import com.project.mq.protocol.AmqpCommand.BasicPublish;
+import com.project.mq.protocol.AmqpCommand.BasicQos;
 import com.project.mq.protocol.AmqpCommand.ConfirmSelect;
 import com.project.mq.protocol.AmqpCommand.QueueDeclare;
 import com.project.mq.protocol.AmqpCommand.BasicAck;
@@ -144,6 +146,83 @@ class DeliveryFailureIsolationTest {
                 "an exception while pumping another connection must not abort cleanup");
         assertEquals(1, brokerChannels(broker), "the closed connection's session must still be removed");
         assertTrue(consumerSink.failures.isEmpty());
+    }
+
+    @Test
+    void failingSessionRequeuesOtherQueueAndHealthyConsumerNeedsNoFurtherEvent() throws Exception {
+        try (LogStore store = new LogStore(tempDir.resolve("multi-queue"), LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), store);
+            Sink failingSink = new Sink();
+            AmqpBroker.ChannelSession failing = broker.openChannel(1, 1, failingSink);
+            broker.declare(failing, declare("pump.a"));
+            broker.declare(failing, declare("pump.b"));
+            broker.consume(failing, new BasicConsume(1, 0, "pump.b", "c-b", false, false, false,
+                    false, Map.of()));
+            publishPersistent(broker, failing, "pump.b", "held-on-b");
+            assertEquals(1, deliverKeys(failingSink).size(), "C must hold one unacked delivery on B");
+
+            Sink healthySink = new Sink();
+            AmqpBroker.ChannelSession healthy = broker.openChannel(2, 1, healthySink);
+            broker.consume(healthy, new BasicConsume(1, 0, "pump.b", "d-b", false, false, false,
+                    false, Map.of()));
+            broker.consume(failing, new BasicConsume(1, 0, "pump.a", "c-a", false, false, false,
+                    false, Map.of()));
+            Files.createDirectory(store.queueDirectory("pump.a").resolve("delivery.checkpoint"));
+
+            publishPersistent(broker, healthy, "pump.a", "fault-on-a");
+
+            assertEquals(1, failingSink.failures.size());
+            assertEquals(java.util.List.of("pump.b"), deliverKeys(healthySink),
+                    "requeue from the failed connection on B must be pumped without another B event");
+            assertEquals("held-on-b", new String(
+                    healthySink.bodies.get(healthySink.bodies.size() - 1), StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void releasingTheGlobalWindowByMultipleAckKeepsQueueRoundRobin() throws Exception {
+        AmqpBroker broker = new AmqpBroker(properties());
+        Sink sink = new Sink();
+        AmqpBroker.ChannelSession session = broker.openChannel(1, 1, sink);
+        for (String queue : List.of("fair.q0", "fair.q1", "fair.q2")) {
+            broker.declare(session, new QueueDeclare(1, 0, queue, false, false, false, false,
+                    false, Map.of()));
+        }
+        broker.qos(session, new BasicQos(1, 0, 3, true));
+        broker.consume(session, new BasicConsume(1, 0, "fair.q0", "c0", false, false, false,
+                false, Map.of()));
+        for (int i = 0; i < 3; i++) {
+            publishPersistent(broker, session, "fair.q0", "q0-" + i);
+        }
+        assertEquals(List.of("fair.q0", "fair.q0", "fair.q0"), deliverKeys(sink));
+        for (String queue : List.of("fair.q1", "fair.q2")) {
+            for (int i = 0; i < 3; i++) {
+                publishPersistent(broker, session, queue, queue + "-" + i);
+            }
+        }
+        broker.consume(session, new BasicConsume(1, 0, "fair.q1", "c1", false, false, false,
+                false, Map.of()));
+        broker.consume(session, new BasicConsume(1, 0, "fair.q2", "c2", false, false, false,
+                false, Map.of()));
+        assertEquals(3, deliverKeys(sink).size(), "the shared window is already full");
+
+        broker.ack(session, new BasicAck(1, 3, true));
+        List<String> after = deliverKeys(sink).subList(3, 6);
+        assertEquals(List.of("fair.q1", "fair.q2", "fair.q1"), after,
+                "a multiple ack frees three slots one at a time and must rotate across queues");
+    }
+
+    private static List<String> deliverKeys(Sink sink) {
+        return sink.commands.stream().filter(BasicDeliver.class::isInstance)
+                .map(BasicDeliver.class::cast).map(BasicDeliver::routingKey).toList();
+    }
+
+    private static void publishPersistent(AmqpBroker broker, AmqpBroker.ChannelSession session,
+                                          String queue, String payload) {
+        broker.publishStart(session, new BasicPublish(session.number(), 0, "", queue, false, false));
+        broker.receiveHeader(session, AmqpContentHeader.decode(
+                new AmqpFrame(AmqpFrameType.HEADER, session.number(), persistentHeader(payload))));
+        broker.receiveBody(session, payload.getBytes(StandardCharsets.UTF_8));
     }
 
     private static int brokerChannels(AmqpBroker broker) throws Exception {

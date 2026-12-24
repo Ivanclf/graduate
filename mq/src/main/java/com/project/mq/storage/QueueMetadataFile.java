@@ -14,15 +14,13 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.util.Arrays;
 import java.util.Optional;
 import java.util.zip.CRC32C;
 
 /**
- * The durable declaration and lifecycle side-car. Version 2 stores the same AMQP
- * {@code queue.declare} payload as version 1 plus a persisted {@code hadConsumer} bit.
- * Version-1 files remain readable and conservatively mean "no consumer observed"; a
- * subsequent real consumer atomically rewrites the file as version 2.
+ * The durable declaration side-car. Its payload is the same AMQP {@code queue.declare}
+ * method shape the broker accepts, wrapped with a version, exact length and CRC-32C.
+ * The file is installed by a temp-file force and same-directory atomic rename.
  */
 final class QueueMetadataFile {
 
@@ -30,22 +28,11 @@ final class QueueMetadataFile {
     static final String TEMP_FILE_NAME = "queue.meta.tmp";
 
     private static final int MAGIC = 0x4D514D44; // "MQMD"
-    private static final int LEGACY_FORMAT_VERSION = 1;
-    private static final int FORMAT_VERSION = 2;
-    private static final int LEGACY_HEADER_BYTES = 12;
-    private static final int HEADER_BYTES = 13;
+    private static final int FORMAT_VERSION = 1;
+    private static final int HEADER_BYTES = 12;
     private static final int TRAILER_BYTES = 4;
 
     private QueueMetadataFile() {
-    }
-
-    /** The declaration is compared by {@link QueueDefinition}; lifecycle state is separate. */
-    record StoredMetadata(QueueDefinition definition, boolean hadConsumer) {
-        StoredMetadata {
-            if (definition == null) {
-                throw new IllegalArgumentException("definition must not be null");
-            }
-        }
     }
 
     static Path path(Path directory) {
@@ -57,10 +44,6 @@ final class QueueMetadataFile {
     }
 
     static Optional<QueueDefinition> read(Path directory) throws IOException {
-        return readMetadata(directory).map(StoredMetadata::definition);
-    }
-
-    static Optional<StoredMetadata> readMetadata(Path directory) throws IOException {
         Path file = path(directory);
         byte[] encoded;
         try {
@@ -68,15 +51,11 @@ final class QueueMetadataFile {
         } catch (NoSuchFileException missing) {
             return Optional.empty();
         }
-        return Optional.of(decodeMetadata(encoded, file));
+        return Optional.of(decode(encoded, file));
     }
 
     static void write(Path directory, QueueDefinition definition) throws IOException {
-        write(directory, new StoredMetadata(definition, false));
-    }
-
-    static void write(Path directory, StoredMetadata metadata) throws IOException {
-        byte[] encoded = encode(metadata);
+        byte[] encoded = encode(definition);
         Path temporary = temporaryPath(directory);
         Path target = path(directory);
         try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE,
@@ -98,19 +77,14 @@ final class QueueMetadataFile {
     }
 
     static byte[] encode(QueueDefinition definition) {
-        return encode(new StoredMetadata(definition, false));
-    }
-
-    static byte[] encode(StoredMetadata metadata) {
         AmqpFrame frame = AmqpCommandCodec.encode(new AmqpCommand.QueueDeclare(1, 0,
-                metadata.definition().name(), false, true, metadata.definition().exclusive(),
-                metadata.definition().autoDelete(), false, metadata.definition().arguments()));
+                definition.name(), false, true, definition.exclusive(), definition.autoDelete(),
+                false, definition.arguments()));
         byte[] payload = frame.payload();
         ByteBuffer encoded = ByteBuffer.allocate(HEADER_BYTES + payload.length + TRAILER_BYTES);
         encoded.putInt(MAGIC);
         encoded.putInt(FORMAT_VERSION);
         encoded.putInt(payload.length);
-        encoded.put((byte) (metadata.hadConsumer() ? 1 : 0));
         encoded.put(payload);
         CRC32C crc = new CRC32C();
         crc.update(encoded.array(), 0, encoded.position());
@@ -119,40 +93,20 @@ final class QueueMetadataFile {
     }
 
     static QueueDefinition decode(byte[] encoded, Path source) throws CorruptedLogException {
-        return decodeMetadata(encoded, source).definition();
-    }
-
-    static StoredMetadata decodeMetadata(byte[] encoded, Path source) throws CorruptedLogException {
-        if (encoded.length < LEGACY_HEADER_BYTES + TRAILER_BYTES) {
+        if (encoded.length < HEADER_BYTES + TRAILER_BYTES) {
             throw corrupted(source, "file is shorter than its fixed header and checksum");
         }
         ByteBuffer input = ByteBuffer.wrap(encoded);
         int magic = input.getInt();
         int version = input.getInt();
+        int payloadLength = input.getInt();
         if (magic != MAGIC) {
             throw corrupted(source, "bad magic 0x" + Integer.toHexString(magic));
         }
-        if (version != LEGACY_FORMAT_VERSION && version != FORMAT_VERSION) {
+        if (version != FORMAT_VERSION) {
             throw corrupted(source, "unsupported format version " + version);
         }
-        int payloadLength = input.getInt();
-        boolean hadConsumer = false;
-        int payloadOffset;
-        if (version == LEGACY_FORMAT_VERSION) {
-            payloadOffset = LEGACY_HEADER_BYTES;
-        } else {
-            if (encoded.length < HEADER_BYTES + TRAILER_BYTES) {
-                throw corrupted(source, "version-2 file is shorter than its fixed header and checksum");
-            }
-            int flag = input.get() & 0xFF;
-            if (flag != 0 && flag != 1) {
-                throw corrupted(source, "had-consumer flag must be 0 or 1, got " + flag);
-            }
-            hadConsumer = flag == 1;
-            payloadOffset = HEADER_BYTES;
-        }
-        long expectedLength = (long) payloadOffset + payloadLength + TRAILER_BYTES;
-        if (payloadLength <= 0 || expectedLength != encoded.length) {
+        if (payloadLength <= 0 || (long) HEADER_BYTES + payloadLength + TRAILER_BYTES != encoded.length) {
             throw corrupted(source, "payload length " + payloadLength + " does not match "
                     + encoded.length + " bytes");
         }
@@ -162,7 +116,8 @@ final class QueueMetadataFile {
         if ((int) crc.getValue() != storedCrc) {
             throw corrupted(source, "CRC-32C mismatch");
         }
-        byte[] payload = Arrays.copyOfRange(encoded, payloadOffset, payloadOffset + payloadLength);
+        byte[] payload = new byte[payloadLength];
+        input.get(payload);
         AmqpCommand command;
         try {
             command = AmqpCommandCodec.decode(new AmqpFrame(AmqpFrameType.METHOD, 1, payload));
@@ -176,9 +131,8 @@ final class QueueMetadataFile {
             throw corrupted(source, "payload is not a named, non-passive, durable queue declaration");
         }
         try {
-            QueueDefinition definition = new QueueDefinition(declare.queue(), declare.exclusive(),
-                    declare.autoDelete(), declare.arguments());
-            return new StoredMetadata(definition, hadConsumer);
+            return new QueueDefinition(declare.queue(), declare.exclusive(), declare.autoDelete(),
+                    declare.arguments());
         } catch (IllegalArgumentException invalid) {
             throw corrupted(source, invalid.getMessage(), invalid);
         }
@@ -189,6 +143,7 @@ final class QueueMetadataFile {
     }
 
     private static CorruptedLogException corrupted(Path source, String detail, Throwable cause) {
-        return new CorruptedLogException("invalid queue metadata " + source.getFileName() + ": " + detail, cause);
+        return new CorruptedLogException("invalid queue metadata " + source.getFileName() + ": " + detail,
+                cause);
     }
 }

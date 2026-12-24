@@ -92,6 +92,7 @@ final class AmqpBroker {
     private final Map<Long, PendingBudget> pendingByConnection = new HashMap<>();
     private final Set<String> pendingStorageDeletes = new LinkedHashSet<>();
     private boolean pumping;
+    private final Set<QueueState> deferredPumps = new LinkedHashSet<>();
 
     AmqpBroker(AmqpServerProperties properties) {
         this(properties, null);
@@ -675,11 +676,25 @@ final class AmqpBroker {
             try {
                 logStore.markDurableQueueHadConsumer(queue.name);
             } catch (IOException failure) {
-                session.consumers.remove(tag);
-                queue.consumers.remove(consumer);
-                queue.nextConsumer = 0;
-                throw AmqpProtocolException.internalError(
-                        "cannot persist durable auto-delete lifecycle for queue '" + queue.name + "'");
+                boolean persisted;
+                try {
+                    persisted = logStore.durableQueueHadConsumer(queue.name);
+                } catch (IOException rereadFailure) {
+                    failure.addSuppressed(rereadFailure);
+                    persisted = false;
+                }
+                if (!persisted) {
+                    session.consumers.remove(tag);
+                    queue.consumers.remove(consumer);
+                    queue.nextConsumer = 0;
+                    throw AmqpProtocolException.internalError(
+                            "cannot persist durable auto-delete lifecycle for queue '" + queue.name + "'");
+                }
+                // The atomic rename became visible before a later force failed. The fact
+                // is present in the durable file image; keep the accepted consumer rather
+                // than rolling back only the in-memory side.
+                LOG.warn("durable auto-delete lifecycle for queue '{}' is visible after an I/O error",
+                        queue.name, failure);
             }
         }
         queue.hadConsumer = true;
@@ -1075,24 +1090,35 @@ final class AmqpBroker {
     }
 
     private void pumpAffected(Collection<QueueState> affected) {
-        for (QueueState queue : new ArrayList<>(affected)) {
-            pump(queue);
-        }
+        requestPumps(affected);
     }
 
     private void pump(QueueState queue) {
-        boolean outermost = !pumping;
-        if (outermost) {
-            pumping = true;
+        requestPumps(List.of(queue));
+    }
+
+    /**
+     * Adds queues to one non-recursive drain loop. A failing session can requeue messages on
+     * several queues while we are already inside a pump; those queues are remembered here
+     * and served in the same outermost drain rather than being stranded until a future event.
+     */
+    private void requestPumps(Collection<QueueState> seeds) {
+        deferredPumps.addAll(seeds);
+        if (pumping) {
+            return;
         }
+        pumping = true;
         try {
-            while (deliverOne(queue)) {
-                // Drain this queue until its consumers or the channel window cannot take more.
+            while (!deferredPumps.isEmpty()) {
+                QueueState queue = deferredPumps.iterator().next();
+                deferredPumps.remove(queue);
+                while (deliverOne(queue)) {
+                    // Drain this queue until its consumers or the channel window cannot take more.
+                }
             }
         } finally {
-            if (outermost) {
-                pumping = false;
-            }
+            pumping = false;
+            deferredPumps.clear();
         }
     }
 
@@ -1122,6 +1148,7 @@ final class AmqpBroker {
             if (!chosen.noAck && chosen.channel.globalPrefetch > 0) {
                 chosen.channel.lastGlobalDeliveryQueue = queue;
             }
+            return true;
         }
         return false;
     }
@@ -1241,9 +1268,7 @@ final class AmqpBroker {
         } catch (RuntimeException nested) {
             LOG.warn("failed to signal transport shutdown after delivery failure", nested);
         }
-        if (!pumping) {
-            pumpAffected(affected);
-        }
+        pumpAffected(affected);
     }
 
     private static void recordDeliveryAttempt(QueueState queue, Message message) {
