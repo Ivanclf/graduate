@@ -525,6 +525,10 @@ public final class QueueLog implements AutoCloseable {
         if (closed || writerLock == null || !writerLock.isValid()) {
             return false;
         }
+        // A regular file is the only marker shape that may authorize cleanup. Check it
+        // before opening the marker: opening a symlink with CREATE/WRITE would follow it
+        // and could make a failed delete look like a committed tombstone later on.
+        LogStore.hasDeletionMarker(directory);
         try {
             LogStore.writeDeletionMarker(directory);
         } catch (IOException failure) {
