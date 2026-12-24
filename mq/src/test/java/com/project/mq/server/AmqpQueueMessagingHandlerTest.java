@@ -713,7 +713,7 @@ class AmqpQueueMessagingHandlerTest {
     }
 
     @Test
-    void otherConnectionPublishingToAnExclusiveQueueIsRefusedBeforeEnqueue() {
+    void otherConnectionCanRoutePublishToAnExclusiveReplyToQueue() {
         AmqpServerProperties properties = defaultProperties();
         AmqpBroker broker = new AmqpBroker(properties);
         EmbeddedChannel owner = openConnection(properties, broker, properties.getFrameMax());
@@ -721,16 +721,21 @@ class AmqpQueueMessagingHandlerTest {
         try {
             send(owner, new QueueDeclare(1, 0, "private.publish", false, false, true, false, false, Map.of()));
             assertEquals("private.publish", expect(owner, QueueDeclareOk.class).queue());
-            publish(owner, "private.publish", "owner-message", basicHeader(13, new byte[]{0, 0}));
 
-            publish(other, "private.publish", "intruder-message", basicHeader(16, new byte[]{0, 0}));
-            expectChannelClose(other, 405, "RESOURCE-LOCKED", 1, AmqpMethod.BASIC_PUBLISH);
-            acceptChannelClose(other, 1);
+            String reply = "reply-message";
+            publish(other, "private.publish", reply, basicHeader(reply.length(), new byte[]{0, 0}));
+            assertTrue(other.isActive(), "cross-connection reply publishing keeps the channel open");
+            assertNull(other.readOutbound(), "a successful publish to an exclusive queue has no reply");
 
             send(owner, new QueueDeclare(1, 0, "private.publish", true, false, true, false, false, Map.of()));
             QueueDeclareOk declaration = expect(owner, QueueDeclareOk.class);
             assertEquals(1, declaration.messageCount(),
-                    "the refused cross-connection publish must not append or enter ready");
+                    "the other connection's routed publish must enter the owner's ready queue");
+
+            send(owner, new BasicGet(1, 0, "private.publish", true));
+            BasicGetOk delivery = expect(owner, BasicGetOk.class);
+            assertEquals("private.publish", delivery.routingKey());
+            assertContent(owner, basicHeader(reply.length(), new byte[]{0, 0}), bytes(reply));
         } finally {
             owner.finishAndReleaseAll();
             other.finishAndReleaseAll();

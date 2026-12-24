@@ -1136,7 +1136,8 @@ final class AmqpBroker {
             confirmPublished(session, confirmSequence);
             return;
         }
-        requireQueueAccess(session, queue, command.method());
+        // Publishing routes through an exchange and does not acquire queue ownership:
+        // other connections must be able to reply to an exclusive reply-to queue.
         if (backpressured && connectionNeedsInboundProgress(session.connectionId)) {
             throw AmqpProtocolException.resourceError(
                     "broker backpressure is active; refusing publish on a connection that needs "
