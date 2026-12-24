@@ -81,16 +81,38 @@ final class AmqpBroker {
     private static final int BODY_BLOCK_SIZE = 8 * 1024;
     private static final long BODY_BLOCK_OVERHEAD_BYTES = 64;
     private static final long CAPTURED_FRAME_OVERHEAD_BYTES = 64;
+    /**
+     * Fixed per-message accounting estimate counted once per retained message. It is a
+     * watermark policy input, not a Java object-graph measurement: decoded String
+     * references and container entries may make the actual heap footprint larger.
+     */
+    static final long MESSAGE_ACCOUNTING_OVERHEAD_BYTES = 128;
 
     private final long maxMessageBytes;
     private final long maxPendingBodyBytesPerConnection;
     private final long maxPendingHeaderBytesPerConnection;
     private final long maxPendingCapturedBytesPerConnection;
+    private final long memoryHighWatermarkBytes;
+    private final long memoryLowWatermarkBytes;
+    private final long storageHighWatermarkBytes;
+    private final long storageLowWatermarkBytes;
     private final LogStore logStore;
     private final Map<String, QueueState> queues = new LinkedHashMap<>();
     private final Set<ChannelSession> channels = new LinkedHashSet<>();
     private final Map<Long, PendingBudget> pendingByConnection = new HashMap<>();
     private final Set<String> pendingStorageDeletes = new LinkedHashSet<>();
+    private final Set<Long> pausedConnections = new LinkedHashSet<>();
+    private long retainedBytes;
+    private long retainedMessages;
+    private long deliveryOutstandingBytes;
+    private long peakRetainedBytes;
+    private long peakDeliveryOutstandingBytes;
+    private long peakStorageBytes;
+    private long pressureEntries;
+    private long pressureExits;
+    private boolean memoryPressure;
+    private boolean storagePressure;
+    private boolean backpressured;
     private boolean pumping;
     private final Set<QueueState> deferredPumps = new LinkedHashSet<>();
 
@@ -108,7 +130,220 @@ final class AmqpBroker {
         this.logStore = logStore;
         this.maxPendingCapturedBytesPerConnection = logStore == null ? 0
                 : (long) logStore.config().maxBatchBytes() - QueueLog.BATCH_HEADER_BYTES;
+        this.memoryHighWatermarkBytes = properties.getMemoryHighWatermarkBytes();
+        this.memoryLowWatermarkBytes = properties.getMemoryLowWatermarkBytes();
+        this.storageHighWatermarkBytes = properties.getStorageHighWatermarkBytes();
+        this.storageLowWatermarkBytes = properties.getStorageLowWatermarkBytes();
         recoverDurableQueues();
+        refreshPressure();
+    }
+
+    /**
+     * The single accounting gate for a newly retained logical message. Redelivery wraps
+     * the same payload in a new {@link Message} object but keeps the original accounting.
+     */
+    private void retain(QueueState queue, Message message) {
+        queue.retainedBytes = Math.addExact(queue.retainedBytes, message.accountedBytes);
+        retainedBytes = Math.addExact(retainedBytes, message.accountedBytes);
+        retainedMessages = Math.addExact(retainedMessages, 1);
+        if (retainedBytes > peakRetainedBytes) {
+            peakRetainedBytes = retainedBytes;
+        }
+    }
+
+    private void release(QueueState queue, Message message) {
+        if (queue.retainedBytes < message.accountedBytes || retainedBytes < message.accountedBytes
+                || retainedMessages < 1) {
+            throw new IllegalStateException("retained-memory accounting underflow for queue " + queue.name);
+        }
+        queue.retainedBytes -= message.accountedBytes;
+        retainedBytes -= message.accountedBytes;
+        retainedMessages--;
+    }
+
+    /**
+     * Reserves a consumer-scoped in-flight delivery window (a channel-scoped window for a
+     * direct {@code basic.get}, which has no Consumer object). Manual-ack deliveries hold
+     * their bytes until settlement; noAck deliveries hold them until every outbound frame
+     * write succeeds. The first delivery is always admitted so one legal message larger
+     * than the window cannot starve forever; all subsequent ones must fit the remainder.
+     * Each consumer has its own window so a slow consumer cannot spend an unrelated
+     * consumer's credit and starve it.
+     */
+    private void reserveDelivery(ChannelSession session, Consumer consumer, Message message) {
+        long amount = message.accountedBytes;
+        session.outstandingDeliveryBytes = Math.addExact(session.outstandingDeliveryBytes, amount);
+        deliveryOutstandingBytes = Math.addExact(deliveryOutstandingBytes, amount);
+        if (consumer != null) {
+            consumer.outstandingDeliveryBytes = Math.addExact(consumer.outstandingDeliveryBytes, amount);
+        }
+        if (deliveryOutstandingBytes > peakDeliveryOutstandingBytes) {
+            peakDeliveryOutstandingBytes = deliveryOutstandingBytes;
+        }
+    }
+
+    private void unreserveDelivery(ChannelSession session, Consumer consumer, Message message) {
+        long amount = message.accountedBytes;
+        if (session.outstandingDeliveryBytes < amount || deliveryOutstandingBytes < amount) {
+            throw new IllegalStateException("delivery-window accounting underflow for channel "
+                    + session.channel);
+        }
+        if (consumer != null && consumer.outstandingDeliveryBytes < amount) {
+            throw new IllegalStateException("delivery-window consumer accounting underflow for channel "
+                    + session.channel);
+        }
+        session.outstandingDeliveryBytes -= amount;
+        deliveryOutstandingBytes -= amount;
+        if (consumer != null) {
+            consumer.outstandingDeliveryBytes -= amount;
+        }
+    }
+
+    private boolean canReserveDeliveryBytes(ChannelSession session, Consumer consumer, Message message) {
+        long reserved = consumer == null
+                ? session.outstandingDeliveryBytes : consumer.outstandingDeliveryBytes;
+        return reserved == 0 || message.accountedBytes <= memoryHighWatermarkBytes - reserved;
+    }
+
+    private long currentStorageBytes() {
+        if (logStore == null) {
+            return 0;
+        }
+        long bytes = logStore.retainedLogBytes();
+        if (bytes > peakStorageBytes) {
+            peakStorageBytes = bytes;
+        }
+        return bytes;
+    }
+
+    /**
+     * Re-evaluates both independent hysteretic watermarks after any operation that can
+     * allocate or release message/log bytes, then applies per-connection read state.
+     */
+    private void refreshPressure() {
+        long storageBytes = currentStorageBytes();
+        boolean wasBackpressured = backpressured;
+        // Each resource owns its own sticky hysteresis bit. A quantity sitting in the
+        // low/high dead band is not a reason to wait for another resource that never hit
+        // its high mark (for example durable bytes retained beside a non-durable backlog).
+        if (retainedBytes >= memoryHighWatermarkBytes) {
+            memoryPressure = true;
+        } else if (memoryPressure && retainedBytes <= memoryLowWatermarkBytes) {
+            memoryPressure = false;
+        }
+        if (logStore != null) {
+            if (storageBytes >= storageHighWatermarkBytes) {
+                storagePressure = true;
+            } else if (storagePressure && storageBytes <= storageLowWatermarkBytes) {
+                storagePressure = false;
+            }
+        } else {
+            storagePressure = false;
+        }
+        backpressured = memoryPressure || storagePressure;
+        if (!wasBackpressured && backpressured) {
+            pressureEntries++;
+            LOG.warn("MQ_BACKPRESSURE_ENGAGED retained_bytes={} memory_high={} storage_bytes={} "
+                            + "storage_high={} reasons={}", retainedBytes, memoryHighWatermarkBytes,
+                    storageBytes, storageHighWatermarkBytes,
+                    memoryPressure && storagePressure ? "memory+storage"
+                            : memoryPressure ? "memory" : "storage");
+        } else if (wasBackpressured && !backpressured) {
+            backpressured = false;
+            pressureExits++;
+            LOG.info("MQ_BACKPRESSURE_RELEASED retained_bytes={} memory_low={} storage_bytes={} "
+                            + "storage_low={}", retainedBytes, memoryLowWatermarkBytes,
+                    storageBytes, storageLowWatermarkBytes);
+        }
+        refreshFlowControl();
+    }
+
+    /**
+     * Only publisher-only connections are safe to stop reading: a connection with an
+     * active consumer or manual unacked deliveries needs inbound consumer/ack progress.
+     * Channel publication is marked at basic.publish start and consumers at basic.consume;
+     * both facts are tracked across all channels of the one TCP connection.
+     */
+    private void refreshFlowControl() {
+        if (!backpressured) {
+            resumeAllConnections();
+            return;
+        }
+        Map<Long, boolean[]> flagsByConnection = new LinkedHashMap<>();
+        for (ChannelSession session : channels) {
+            if (session.released || session.closing) {
+                continue;
+            }
+            boolean[] flags = flagsByConnection.computeIfAbsent(session.connectionId, ignored -> new boolean[2]);
+            if (session.published) {
+                flags[0] = true;
+            }
+            if (!session.consumers.isEmpty() || !session.unacked.isEmpty()) {
+                flags[1] = true;
+            }
+        }
+        for (Long connectionId : new ArrayList<>(pausedConnections)) {
+            boolean[] flags = flagsByConnection.get(connectionId);
+            if (flags == null || !flags[0] || flags[1]) {
+                setConnectionReadsPaused(connectionId, false);
+                pausedConnections.remove(connectionId);
+            }
+        }
+        for (Map.Entry<Long, boolean[]> entry : flagsByConnection.entrySet()) {
+            boolean[] flags = entry.getValue();
+            if (flags[0] && !flags[1] && !pausedConnections.contains(entry.getKey())) {
+                setConnectionReadsPaused(entry.getKey(), true);
+                pausedConnections.add(entry.getKey());
+            }
+        }
+    }
+
+    private void resumeAllConnections() {
+        if (pausedConnections.isEmpty()) {
+            return;
+        }
+        for (Long connectionId : new ArrayList<>(pausedConnections)) {
+            setConnectionReadsPaused(connectionId, false);
+        }
+        pausedConnections.clear();
+    }
+
+    private void setConnectionReadsPaused(long connectionId, boolean paused) {
+        for (ChannelSession session : channels) {
+            if (session.connectionId == connectionId) {
+                session.sink.setReadsPaused(paused);
+            }
+        }
+    }
+
+    /**
+     * A connection in this state must keep reading inbound frames: an active consumer
+     * needs to receive deliveries (and may cancel), and a manual-ack delivery needs its
+     * basic.ack/nack/reject. Manual {@code basic.get} unacked entries have no Consumer
+     * reference, and unacked entries remain after a consumer is cancelled; both cases
+     * still require inbound progress. Pausing such a connection would permanently block
+     * the very settlement that releases pressure.
+     */
+    private boolean connectionNeedsInboundProgress(long connectionId) {
+        for (ChannelSession session : channels) {
+            if (session.connectionId == connectionId && !session.closing && !session.released
+                    && (!session.consumers.isEmpty() || !session.unacked.isEmpty())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Public monitor view; all fields are a consistent snapshot under the broker monitor. */
+    synchronized BrokerResourceSnapshot resourceSnapshot() {
+        long storageBytes = currentStorageBytes();
+        java.lang.management.MemoryUsage heap = BrokerResourceSnapshot.heap();
+        return new BrokerResourceSnapshot(retainedBytes, retainedMessages, deliveryOutstandingBytes,
+                storageBytes, memoryHighWatermarkBytes, memoryLowWatermarkBytes,
+                storageHighWatermarkBytes, storageLowWatermarkBytes, peakRetainedBytes,
+                peakDeliveryOutstandingBytes, peakStorageBytes, pressureEntries, pressureExits,
+                backpressured, pausedConnections.size(), heap.getUsed(), heap.getCommitted(),
+                heap.getMax());
     }
 
     /**
@@ -165,9 +400,11 @@ final class AmqpBroker {
                             new IOException("retained unacknowledged sequence " + retained
                                     + " is missing from durable queue '" + definition.name() + "'"));
                     MessageContent content = stored.content();
-                    queue.ready.addLast(new Message("", definition.name(),
+                    Message message = new Message("", definition.name(),
                             content.headerFrame().payload(), content.body(),
-                            log.wasDeliveryAttempted(sequence), sequence));
+                            log.wasDeliveryAttempted(sequence), sequence);
+                    queue.ready.addLast(message);
+                    retain(queue, message);
                 }
                 recovered = queue;
             } catch (IOException failure) {
@@ -215,6 +452,13 @@ final class AmqpBroker {
         /** Close the owning transport after an outbound delivery failure. */
         default void fail(Throwable cause) {
         }
+
+        /**
+         * Stop/resume reading complete frames from this channel's TCP connection. The
+         * production sink changes Netty auto-read; direct tests can observe the calls.
+         */
+        default void setReadsPaused(boolean paused) {
+        }
     }
 
     @FunctionalInterface
@@ -254,6 +498,8 @@ final class AmqpBroker {
         private PendingPublish pending;
         private boolean publisherConfirms;
         private long nextPublishSequence = 1;
+        private long outstandingDeliveryBytes;
+        private boolean published;
 
         private ChannelSession(long connectionId, int channel, Sink sink) {
             this.connectionId = connectionId;
@@ -291,6 +537,8 @@ final class AmqpBroker {
         private int nextConsumer;
         private boolean hadConsumer;
         private boolean deleted;
+        /** Message bytes plus fixed overhead retained by this queue in all delivery states. */
+        private long retainedBytes;
 
         private QueueState(String name, boolean durable, boolean exclusive, boolean autoDelete,
                            Map<String, Object> arguments, long ownerConnectionId, QueueLog log) {
@@ -312,6 +560,8 @@ final class AmqpBroker {
         private final boolean exclusive;
         private final int prefetchLimit;
         private int outstanding;
+        /** Accounted bytes in unacked or pending-noAck deliveries for this consumer. */
+        private long outstandingDeliveryBytes;
 
         private Consumer(ChannelSession channel, QueueState queue, String tag, boolean noAck,
                          boolean exclusive, int prefetchLimit) {
@@ -340,11 +590,13 @@ final class AmqpBroker {
 
     private static final class PendingNoAck {
         private final long tag;
+        private final Consumer consumer;
         private final QueueState queue;
         private final Message message;
 
-        private PendingNoAck(long tag, QueueState queue, Message message) {
+        private PendingNoAck(long tag, Consumer consumer, QueueState queue, Message message) {
             this.tag = tag;
+            this.consumer = consumer;
             this.queue = queue;
             this.message = message;
         }
@@ -419,6 +671,7 @@ final class AmqpBroker {
         private final byte[] header;
         private final byte[] body;
         private final boolean redelivered;
+        private final long accountedBytes;
         /** Queue-local persisted sequence, or -1 for a message that was never logged. */
         private final long logSequence;
 
@@ -429,6 +682,8 @@ final class AmqpBroker {
             this.header = header;
             this.body = body;
             this.redelivered = redelivered;
+            this.accountedBytes = Math.addExact(MESSAGE_ACCOUNTING_OVERHEAD_BYTES,
+                    (long) header.length + body.length);
             this.logSequence = logSequence;
         }
 
@@ -445,6 +700,7 @@ final class AmqpBroker {
 
     synchronized void forgetChannel(ChannelSession session) {
         channels.remove(session);
+        refreshFlowControl();
     }
 
     /** Release consumers, pending content and unacked deliveries before sending channel.close. */
@@ -474,6 +730,7 @@ final class AmqpBroker {
         for (QueueState queue : affected) {
             autoDeleteIfNeeded(queue);
         }
+        refreshPressure();
         if (pumpAfterRelease) {
             try {
                 pumpAffected(affected);
@@ -509,6 +766,7 @@ final class AmqpBroker {
                 }
             }
         }
+        pausedConnections.remove(connectionId);
     }
 
     synchronized Declaration declare(ChannelSession session, QueueDeclare command) {
@@ -546,6 +804,9 @@ final class AmqpBroker {
                     command.arguments(), owner, log);
             queues.put(name, queue);
             session.lastDeclaredQueue = name;
+            // openQueue may have completed an interrupted tombstone cleanup (or this
+            // declaration may have completed it above), which can lower real disk usage.
+            refreshPressure();
             return new Declaration(name, 0, 0);
         }
         requireQueueAccess(session, queue, command.method());
@@ -574,10 +835,13 @@ final class AmqpBroker {
                 .filter(message -> message.logSequence >= 0)
                 .mapToLong(message -> message.logSequence)
                 .toArray();
-        queue.ready.clear();
+        while (!queue.ready.isEmpty()) {
+            release(queue, queue.ready.removeFirst());
+        }
         if (queue.log != null && loggedSequences.length > 0) {
             persistAcknowledgements(queue.name, queue.log, loggedSequences);
         }
+        refreshPressure();
         return count;
     }
 
@@ -596,6 +860,7 @@ final class AmqpBroker {
                             "cannot remove durable queue log for '" + name + "'");
                 }
             }
+            refreshPressure();
             return 0;
         }
         requireQueueAccess(session, queue, command.method());
@@ -613,6 +878,7 @@ final class AmqpBroker {
             throw AmqpProtocolException.internalError(
                     "cannot remove durable queue log for '" + queue.name + "'");
         }
+        refreshPressure();
         return count;
     }
 
@@ -701,6 +967,7 @@ final class AmqpBroker {
         if (!command.noWait()) {
             session.sink.send(new BasicConsumeOk(session.channel, tag));
         }
+        refreshFlowControl();
         pump(queue);
     }
 
@@ -714,6 +981,7 @@ final class AmqpBroker {
         }
         if (consumer != null) {
             autoDeleteIfNeeded(consumer.queue);
+            refreshFlowControl();
             pump(consumer.queue);
         }
     }
@@ -735,6 +1003,19 @@ final class AmqpBroker {
                     "basic.publish immediate=true is not supported",
                     command.method().classId(), command.method().methodId());
         }
+        if (backpressured && !pausedConnections.contains(session.connectionId)) {
+            // A connection already admitted into this pressure epoch is in
+            // pausedConnections: its remaining frames may already have been decoded in the
+            // read callback that crossed the mark. Every other connection - especially a
+            // newly opened producer or one kept readable for unacked settlements - must
+            // not start another publish. Continuing would let each new connection add a
+            // whole extra message despite the broker already being at its high mark.
+            throw AmqpProtocolException.resourceError(
+                    "broker backpressure is active; refusing basic.publish on a new or "
+                            + "consumer/settlement connection until the low watermark resumes reads",
+                    command.method().classId(), command.method().methodId());
+        }
+        session.published = true;
         long confirmSequence = -1;
         if (session.publisherConfirms) {
             if (session.nextPublishSequence <= 0) {
@@ -856,6 +1137,12 @@ final class AmqpBroker {
             return;
         }
         requireQueueAccess(session, queue, command.method());
+        if (backpressured && connectionNeedsInboundProgress(session.connectionId)) {
+            throw AmqpProtocolException.resourceError(
+                    "broker backpressure is active; refusing publish on a connection that needs "
+                            + "inbound consumer/ack progress",
+                    command.method().classId(), command.method().methodId());
+        }
         long logSequence = -1;
         boolean confirmSelected = confirmSequence >= 0;
         if (confirmSelected && queue.durable && pending.header.isPersistent() && queue.log == null) {
@@ -882,6 +1169,8 @@ final class AmqpBroker {
                     Message uncertain = new Message(command.exchange(), command.routingKey(),
                             pending.header.rawPayload(), body, false, logSequence);
                     queue.ready.addLast(uncertain);
+                    retain(queue, uncertain);
+                    refreshPressure();
                 }
                 throw AmqpProtocolException.internalError(
                         "cannot append persistent message to durable queue '" + queue.name + "'");
@@ -890,6 +1179,8 @@ final class AmqpBroker {
         Message message = new Message(command.exchange(), command.routingKey(),
                 pending.header.rawPayload(), body, false, logSequence);
         queue.ready.addLast(message);
+        retain(queue, message);
+        refreshPressure();
         confirmPublished(session, confirmSequence);
         pump(queue);
     }
@@ -936,7 +1227,15 @@ final class AmqpBroker {
             session.sink.send(new BasicGetEmpty(session.channel, ""));
             return;
         }
-        Message message = queue.ready.removeFirst();
+        Message message = queue.ready.peekFirst();
+        if (!canReserveDeliveryBytes(session, null, message)) {
+            // basic.get bypasses per-consumer prefetch-count windows by protocol, but it
+            // still consumes its channel's in-flight byte allowance so pipelined pulls
+            // cannot copy an unbounded ready backlog into outbound buffers.
+            session.sink.send(new BasicGetEmpty(session.channel, ""));
+            return;
+        }
+        queue.ready.removeFirst();
         if (!headerFits(session, message)) {
             queue.ready.addFirst(message);
             throw AmqpProtocolException.frameError(
@@ -955,9 +1254,10 @@ final class AmqpBroker {
             session.unacked.put(tag, new Unacked(tag, null, queue, message));
             pendingNoAck = null;
         } else {
-            pendingNoAck = new PendingNoAck(tag, queue, message);
+            pendingNoAck = new PendingNoAck(tag, null, queue, message);
             session.pendingNoAcks.put(tag, pendingNoAck);
         }
+        reserveDelivery(session, null, message);
         WriteFence methodWrite;
         WriteFence contentWrite;
         try {
@@ -998,7 +1298,11 @@ final class AmqpBroker {
             requeue(selected, affected);
         } else {
             acknowledgeSettled(selected);
+            for (Unacked delivery : selected) {
+                release(delivery.queue, delivery.message);
+            }
         }
+        refreshPressure();
         pumpAfterSettlement(session, selected, affected);
     }
 
@@ -1158,6 +1462,9 @@ final class AmqpBroker {
         if (session.closing || session.released || !session.sink.isActive() || !headerFits(session, message)) {
             return false;
         }
+        if (!canReserveDeliveryBytes(session, consumer, message)) {
+            return false;
+        }
         if (consumer.noAck) {
             return true;
         }
@@ -1194,9 +1501,10 @@ final class AmqpBroker {
             session.globalOutstanding++;
             pendingNoAck = null;
         } else {
-            pendingNoAck = new PendingNoAck(tag, consumer.queue, message);
+            pendingNoAck = new PendingNoAck(tag, consumer, consumer.queue, message);
             session.pendingNoAcks.put(tag, pendingNoAck);
         }
+        reserveDelivery(session, consumer, message);
         WriteFence methodWrite;
         WriteFence contentWrite;
         try {
@@ -1240,11 +1548,22 @@ final class AmqpBroker {
     }
 
     private synchronized void completeNoAckDelivery(ChannelSession session, PendingNoAck pending) {
-        if (session.pendingNoAcks.remove(pending.tag, pending)
-                && !session.released && !session.closing
+        if (!session.pendingNoAcks.remove(pending.tag, pending)) {
+            return;
+        }
+        // Successful noAck writes release both the retained copy and its delivery-window
+        // credit, even if the session/queue changed while the socket write was in flight.
+        unreserveDelivery(session, pending.consumer, pending.message);
+        release(pending.queue, pending.message);
+        if (!session.released && !session.closing
                 && !pending.queue.deleted && queues.get(pending.queue.name) == pending.queue) {
             acknowledgeImmediately(pending.queue, pending.message);
         }
+        refreshPressure();
+        // The original noAck loop used to send the entire ready queue in one pump. With
+        // a byte window it may stop before all messages are sent; completed write credit
+        // must therefore schedule the next delivery rather than wait for a new command.
+        pump(pending.queue);
     }
 
     private synchronized void failSession(ChannelSession session, Throwable failure) {
@@ -1328,6 +1647,7 @@ final class AmqpBroker {
                 delivery.consumer.outstanding--;
                 session.globalOutstanding--;
             }
+            unreserveDelivery(session, delivery.consumer, delivery.message);
             affected.add(delivery.queue);
         }
     }
@@ -1339,13 +1659,16 @@ final class AmqpBroker {
             if (!queue.deleted && queues.get(queue.name) == queue) {
                 queue.ready.addFirst(delivery.message.redelivered());
                 affected.add(queue);
+            } else {
+                release(queue, delivery.message);
             }
         }
     }
 
     private void requeueUnacked(ChannelSession session, Set<QueueState> affected) {
-        requeue(new ArrayList<>(session.unacked.values()), affected);
-        session.unacked.clear();
+        List<Unacked> selected = new ArrayList<>(session.unacked.values());
+        removeUnacked(session, selected, affected);
+        requeue(selected, affected);
     }
 
     private void requeuePendingNoAcks(ChannelSession session, Set<QueueState> affected) {
@@ -1353,9 +1676,12 @@ final class AmqpBroker {
         for (int index = pending.size() - 1; index >= 0; index--) {
             PendingNoAck delivery = pending.get(index);
             QueueState queue = delivery.queue;
+            unreserveDelivery(session, delivery.consumer, delivery.message);
             if (!queue.deleted && queues.get(queue.name) == queue) {
                 queue.ready.addFirst(delivery.message.redelivered());
                 affected.add(queue);
+            } else {
+                release(queue, delivery.message);
             }
         }
         session.pendingNoAcks.clear();
@@ -1411,7 +1737,9 @@ final class AmqpBroker {
         }
         queues.remove(queue.name);
         queue.deleted = true;
-        queue.ready.clear();
+        while (!queue.ready.isEmpty()) {
+            release(queue, queue.ready.removeFirst());
+        }
         List<Consumer> consumers = new ArrayList<>(queue.consumers);
         queue.consumers.clear();
         for (Consumer consumer : consumers) {
@@ -1420,6 +1748,7 @@ final class AmqpBroker {
                 consumer.channel.sink.send(new BasicCancel(consumer.channel.channel, consumer.tag, true));
             }
         }
+        refreshPressure();
         return storageFailure;
     }
 
@@ -1435,6 +1764,7 @@ final class AmqpBroker {
                     "cannot finish pending deletion of durable queue log for '" + queueName + "'");
         }
         pendingStorageDeletes.remove(queueName);
+        refreshPressure();
     }
 
     private QueueState requireQueue(ChannelSession session, String name, AmqpMethod method) {

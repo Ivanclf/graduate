@@ -30,6 +30,7 @@ public final class LogStore implements AutoCloseable {
     /** Marker left in a queue directory while deletion is incomplete. */
     static final String DELETION_MARKER = ".deleting";
     private static final Pattern QUEUE_DIRECTORY = Pattern.compile("q-[0-9a-f]{64}");
+    private static final Pattern RETAINED_DATA_FILE = Pattern.compile("\\d{20}\\.(?:log|index)");
 
     private final Path root;
     private final LogConfig config;
@@ -50,6 +51,31 @@ public final class LogStore implements AutoCloseable {
 
     public LogConfig config() {
         return config;
+    }
+
+    /**
+     * Actual on-disk sizes of retained data segments and sparse index files under the
+     * queue directories. The filesystem is authoritative rather than the cached map:
+     * after a failed deletion the QueueLog has been removed from {@code queues} but its
+     * tombstoned .log/.index files still consume storage until an unlink succeeds. Scan
+     * depth is fixed at two levels and lock/metadata/checkpoint side-cars are excluded,
+     * so this is a bounded directory walk rather than a recursive unbounded scan.
+     */
+    public synchronized long retainedLogBytes() {
+        ensureOpen();
+        try (var paths = Files.walk(root, 2)) {
+            long bytes = 0;
+            for (Path path : paths.toList()) {
+                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+                        && RETAINED_DATA_FILE.matcher(path.getFileName().toString()).matches()) {
+                    bytes = Math.addExact(bytes, Files.size(path));
+                }
+            }
+            return bytes;
+        } catch (IOException | UncheckedIOException failure) {
+            throw new IllegalStateException("cannot measure retained durable log bytes under " + root,
+                    failure);
+        }
     }
 
     /** A deterministic, collision-resistant direct child of the store root. */

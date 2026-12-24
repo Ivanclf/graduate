@@ -294,6 +294,28 @@ public final class QueueLog implements AutoCloseable {
         return nextSequence;
     }
 
+    /**
+     * Logical bytes retained on disk for this generation: live and not-yet-unlinked
+     * obsolete data segments plus their sparse index entries. It is an in-memory read of
+     * the maintained segment accounting, not a directory walk. Checkpoints and metadata
+     * are small side-cars and are deliberately excluded. {@link LogStore#retainedLogBytes()}
+     * uses an on-disk scan instead so it also counts tombstoned files awaiting deletion.
+     */
+    public synchronized long retainedLogBytes() {
+        long bytes = 0;
+        for (Segment segment : segments) {
+            bytes = Math.addExact(bytes, retainedBytes(segment));
+        }
+        for (Segment segment : obsoleteSegments) {
+            bytes = Math.addExact(bytes, retainedBytes(segment));
+        }
+        return bytes;
+    }
+
+    private static long retainedBytes(Segment segment) {
+        return Math.addExact(segment.size, (long) segment.indexes.size() * INDEX_ENTRY_BYTES);
+    }
+
     public synchronized List<SegmentInfo> segments() {
         return segments.stream()
                 .map(segment -> new SegmentInfo(segment.baseSequence, segment.messageCount,

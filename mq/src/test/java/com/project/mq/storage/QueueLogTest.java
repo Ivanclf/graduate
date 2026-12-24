@@ -34,6 +34,33 @@ class QueueLogTest {
     Path tempDir;
 
     @Test
+    void retainedLogBytesCountDataAndIndexUntilAcknowledgementReclaimsSegments() throws Exception {
+        Path directory = tempDir.resolve("retained-log-bytes");
+        LogConfig config = new LogConfig(256, 128, 1_000_000);
+        try (QueueLog log = new QueueLog(directory, config)) {
+            assertEquals(0, log.retainedLogBytes());
+            for (int i = 0; i < 5; i++) {
+                log.append(message(i + 1, header(64, null, 2), List.of(pattern(64, i + 1))));
+                long dataAndIndex = 0;
+                for (SegmentInfo segment : log.segments()) {
+                    Path data = directory.resolve(String.format("%020d.log", segment.baseSequence()));
+                    Path index = directory.resolve(String.format("%020d.index", segment.baseSequence()));
+                    dataAndIndex += Files.size(data) + Files.size(index);
+                }
+                assertEquals(dataAndIndex, log.retainedLogBytes(),
+                        "reported storage must include live data and sparse-index bytes");
+            }
+
+            for (int i = 0; i < 4; i++) {
+                log.acknowledge(i);
+            }
+            assertTrue(log.retainedLogBytes() > 0, "an unacknowledged tail keeps its log bytes counted");
+            log.acknowledge(4);
+            assertEquals(0, log.retainedLogBytes(), "acknowledging all messages removes every retained log segment");
+        }
+    }
+
+    @Test
     void appendsRawAmqpContentFramesInsideVersionedCrc32cEnvelope() throws Exception {
         Path directory = tempDir.resolve("raw-format");
         byte[] body = pattern(300, 17);

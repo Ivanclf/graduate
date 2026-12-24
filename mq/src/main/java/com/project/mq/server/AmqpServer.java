@@ -25,7 +25,10 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -49,6 +52,8 @@ public class AmqpServer implements SmartLifecycle {
     private final AtomicInteger activeConnections = new AtomicInteger();
     private volatile Channel serverChannel;
     private volatile LogStore logStore;
+    private volatile AmqpBroker broker;
+    private volatile ScheduledExecutorService memoryMonitor;
     private volatile boolean running;
 
     public AmqpServer(AmqpServerProperties properties) {
@@ -113,10 +118,21 @@ public class AmqpServer implements SmartLifecycle {
             }
             serverChannel = bind.channel();
             logStore = openedLogStore;
+            broker = newBroker;
             running = true;
+            startMemoryMonitor(newBroker);
             LOG.info("AMQP server listening on {} (transport={})",
                     serverChannel.localAddress(), serverChannel.getClass().getSimpleName());
         } catch (RuntimeException failure) {
+            running = false;
+            stopMemoryMonitor();
+            Channel bound = serverChannel;
+            serverChannel = null;
+            if (bound != null) {
+                bound.close().awaitUninterruptibly();
+            }
+            broker = null;
+            logStore = null;
             closeLogStore(openedLogStore, failure);
             shutdownEventLoops();
             throw failure;
@@ -131,12 +147,14 @@ public class AmqpServer implements SmartLifecycle {
         running = false;
         Channel listening = serverChannel;
         serverChannel = null;
+        stopMemoryMonitor();
         if (listening != null) {
             listening.close().awaitUninterruptibly();
         }
         shutdownEventLoops();
         LogStore store = logStore;
         logStore = null;
+        broker = null;
         if (store != null) {
             try {
                 store.close();
@@ -169,6 +187,61 @@ public class AmqpServer implements SmartLifecycle {
         if (boss != null) {
             boss.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();
         }
+    }
+
+    private void startMemoryMonitor(AmqpBroker monitored) {
+        Duration interval = properties.getMemoryMonitorInterval();
+        long nanos = interval.toNanos();
+        if (nanos == 0) {
+            return;
+        }
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "mq-memory-monitor");
+            thread.setDaemon(true);
+            return thread;
+        });
+        memoryMonitor = executor;
+        try {
+            executor.scheduleAtFixedRate(() -> {
+                try {
+                    LOG.info("MQ_MEMORY_SAMPLE {}", monitored.resourceSnapshot().logLine());
+                } catch (RuntimeException failure) {
+                    LOG.warn("failed to sample broker memory", failure);
+                }
+            }, nanos, nanos, TimeUnit.NANOSECONDS);
+        } catch (RuntimeException failure) {
+            executor.shutdownNow();
+            memoryMonitor = null;
+            throw failure;
+        }
+    }
+
+    private void stopMemoryMonitor() {
+        ScheduledExecutorService active = memoryMonitor;
+        memoryMonitor = null;
+        if (active == null) {
+            return;
+        }
+        active.shutdownNow();
+        try {
+            if (!active.awaitTermination(1, TimeUnit.SECONDS)) {
+                LOG.warn("memory monitor did not stop within one second");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Live and peak T09 resource gauges for monitoring and acceptance tests. Call while
+     * the server is running; the returned record is a consistent immutable snapshot.
+     */
+    public BrokerResourceSnapshot resourceSnapshot() {
+        AmqpBroker active = broker;
+        if (!running || active == null) {
+            throw new IllegalStateException("AMQP server is not running");
+        }
+        return active.resourceSnapshot();
     }
 
     /** The actual bound port, useful when {@code mq.amqp.port=0}. */

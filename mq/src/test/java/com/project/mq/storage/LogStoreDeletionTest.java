@@ -85,6 +85,44 @@ class LogStoreDeletionTest {
     }
 
     @Test
+    void failedDeletionRetainsActualLogBytesInStorageAccountingUntilRetryUnlinksThem() throws Exception {
+        Path root = tempDir.resolve("failed-delete-storage-accounting");
+        AtomicBoolean failDeletion = new AtomicBoolean(true);
+        LogStore.FileDeleter flaky = path -> {
+            if (failDeletion.get() && path.getFileName().toString().endsWith(".log")) {
+                throw new IOException("injected deletion failure: " + path);
+            }
+            return Files.deleteIfExists(path);
+        };
+        try (LogStore store = new LogStore(root, LogConfig.defaults(), flaky)) {
+            QueueLog old = store.openQueue("orders");
+            old.append(message(2));
+            old.forceData();
+            Path directory = store.queueDirectory("orders");
+            long retainedBefore = store.retainedLogBytes();
+            assertTrue(retainedBefore > 0);
+            assertThrows(LogStore.DeletionTombstonedException.class, () -> store.deleteQueue("orders"));
+            long actualFiles = 0;
+            try (var files = Files.list(directory)) {
+                for (Path file : files.toList()) {
+                    String name = file.getFileName().toString();
+                    if (name.endsWith(".log") || name.endsWith(".index")) {
+                        actualFiles += Files.size(file);
+                    }
+                }
+            }
+            assertTrue(actualFiles > 0, "the failed delete leaves a real data file behind");
+            assertEquals(actualFiles, store.retainedLogBytes(),
+                    "tombstoned bytes must remain in the storage watermark until they are actually unlinked");
+            assertThrows(IOException.class, () -> store.openQueue("orders"));
+            failDeletion.set(false);
+            QueueLog fresh = store.openQueue("orders");
+            assertEquals(0, fresh.nextSequence());
+            assertEquals(0, store.retainedLogBytes());
+        }
+    }
+
+    @Test
     void aQueueLogRefusesToRecoverDirectoryWhileADeletionMarkerIsPresent() throws Exception {
         Path root = tempDir.resolve("constructor-marker");
         Path directory;

@@ -34,6 +34,12 @@ public class AmqpServerProperties {
     private long storageSegmentBytes = LogConfig.DEFAULT_MAX_SEGMENT_BYTES;
     private long storageIndexIntervalBytes = LogConfig.DEFAULT_INDEX_INTERVAL_BYTES;
     private int storageMaxBatchBytes = LogConfig.DEFAULT_MAX_BATCH_BYTES;
+    private long memoryHighWatermarkBytes = 64L * 1024 * 1024;
+    private long memoryLowWatermarkBytes = 32L * 1024 * 1024;
+    private long storageHighWatermarkBytes = 32L * 1024 * 1024;
+    private long storageLowWatermarkBytes = 24L * 1024 * 1024;
+    private Duration memoryMonitorInterval = Duration.ofSeconds(1);
+    private Duration maxReadPause = Duration.ofSeconds(60);
 
     public String getHost() {
         return host;
@@ -159,6 +165,78 @@ public class AmqpServerProperties {
         this.storageMaxBatchBytes = storageMaxBatchBytes;
     }
 
+    /**
+     * Accounted message memory (payloads plus a fixed per-message estimate) at which
+     * publisher-only connections stop being read. {@link #getMemoryLowWatermarkBytes()}
+     * is the lower mark at which they are read again; the gap prevents small settlements
+     * from immediately re-crossing the high mark.
+     */
+    public long getMemoryHighWatermarkBytes() {
+        return memoryHighWatermarkBytes;
+    }
+
+    public void setMemoryHighWatermarkBytes(long memoryHighWatermarkBytes) {
+        this.memoryHighWatermarkBytes = memoryHighWatermarkBytes;
+    }
+
+    public long getMemoryLowWatermarkBytes() {
+        return memoryLowWatermarkBytes;
+    }
+
+    public void setMemoryLowWatermarkBytes(long memoryLowWatermarkBytes) {
+        this.memoryLowWatermarkBytes = memoryLowWatermarkBytes;
+    }
+
+    /**
+     * Retained data-plus-index bytes of durable queue logs at which publisher-only
+     * connections stop being read. It is independent of retained in-memory messages:
+     * acknowledged data can remain on disk until a whole reclamation boundary is met,
+     * and a low disk limit can deliberately protect a host with a larger heap.
+     */
+    public long getStorageHighWatermarkBytes() {
+        return storageHighWatermarkBytes;
+    }
+
+    public void setStorageHighWatermarkBytes(long storageHighWatermarkBytes) {
+        this.storageHighWatermarkBytes = storageHighWatermarkBytes;
+    }
+
+    public long getStorageLowWatermarkBytes() {
+        return storageLowWatermarkBytes;
+    }
+
+    public void setStorageLowWatermarkBytes(long storageLowWatermarkBytes) {
+        this.storageLowWatermarkBytes = storageLowWatermarkBytes;
+    }
+
+    /**
+     * Period between {@code MQ_MEMORY_SAMPLE} monitor log lines. {@link Duration#ZERO}
+     * leaves the on-demand {@code AmqpServer.resourceSnapshot()} available but suppresses
+     * periodic logging; a non-zero period must be at least one millisecond.
+     */
+    public Duration getMemoryMonitorInterval() {
+        return memoryMonitorInterval;
+    }
+
+    public void setMemoryMonitorInterval(Duration memoryMonitorInterval) {
+        this.memoryMonitorInterval = memoryMonitorInterval;
+    }
+
+    /**
+     * Upper bound on how long one TCP connection may remain read-paused by backpressure.
+     * A legitimate slow consumer may hold the producer for a while, but stopped reading
+     * also hides peer EOF and inbound heartbeats. Closing the paused transport at this
+     * deadline releases its connection slot; the producer reconnects after watermark
+     * recovery instead of leaking an indefinitely paused socket.
+     */
+    public Duration getMaxReadPause() {
+        return maxReadPause;
+    }
+
+    public void setMaxReadPause(Duration maxReadPause) {
+        this.maxReadPause = maxReadPause;
+    }
+
     LogConfig logConfig() {
         return new LogConfig(storageSegmentBytes, storageIndexIntervalBytes, storageMaxBatchBytes);
     }
@@ -216,6 +294,43 @@ public class AmqpServerProperties {
         }
         if (virtualHost.getBytes(StandardCharsets.UTF_8).length > 255) {
             throw new IllegalArgumentException("mq.amqp.virtual-host exceeds the 255-byte shortstr limit");
+        }
+        if (memoryHighWatermarkBytes < 1) {
+            throw new IllegalArgumentException(
+                    "mq.amqp.memory-high-watermark-bytes must be positive, got " + memoryHighWatermarkBytes);
+        }
+        if (memoryLowWatermarkBytes < 0 || memoryLowWatermarkBytes >= memoryHighWatermarkBytes) {
+            throw new IllegalArgumentException("mq.amqp.memory-low-watermark-bytes must be in [0, "
+                    + memoryHighWatermarkBytes + "), got " + memoryLowWatermarkBytes);
+        }
+        if (storageHighWatermarkBytes < 1) {
+            throw new IllegalArgumentException(
+                    "mq.amqp.storage-high-watermark-bytes must be positive, got " + storageHighWatermarkBytes);
+        }
+        if (storageLowWatermarkBytes < 0 || storageLowWatermarkBytes >= storageHighWatermarkBytes) {
+            throw new IllegalArgumentException("mq.amqp.storage-low-watermark-bytes must be in [0, "
+                    + storageHighWatermarkBytes + "), got " + storageLowWatermarkBytes);
+        }
+        Objects.requireNonNull(memoryMonitorInterval, "memoryMonitorInterval");
+        if (memoryMonitorInterval.isNegative()
+                || (!memoryMonitorInterval.isZero() && memoryMonitorInterval.compareTo(Duration.ofMillis(1)) < 0)) {
+            throw new IllegalArgumentException("mq.amqp.memory-monitor-interval must be zero or at least 1ms, got "
+                    + memoryMonitorInterval);
+        }
+        try {
+            memoryMonitorInterval.toNanos();
+        } catch (ArithmeticException tooLarge) {
+            throw new IllegalArgumentException(
+                    "mq.amqp.memory-monitor-interval is too large: " + memoryMonitorInterval, tooLarge);
+        }
+        Objects.requireNonNull(maxReadPause, "maxReadPause");
+        if (maxReadPause.isZero() || maxReadPause.isNegative()) {
+            throw new IllegalArgumentException("mq.amqp.max-read-pause must be positive, got " + maxReadPause);
+        }
+        try {
+            maxReadPause.toNanos();
+        } catch (ArithmeticException tooLarge) {
+            throw new IllegalArgumentException("mq.amqp.max-read-pause is too large: " + maxReadPause, tooLarge);
         }
         LogConfig config = logConfig();
         if (storageDirectory != null) {

@@ -74,6 +74,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private ScheduledFuture<?> heartbeatTask;
     private ScheduledFuture<?> closeOkTimeout;
     private ScheduledFuture<?> handshakeTimeoutTask;
+    private ScheduledFuture<?> readPauseTimeout;
 
     AmqpConnectionHandler(AmqpServerProperties properties) {
         this(properties, System::nanoTime, new AmqpBroker(properties));
@@ -116,6 +117,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         cancelHeartbeat();
         cancelHandshakeTimeout();
         cancelCloseOkTimeout();
+        cancelReadPauseTimeout();
         state = nextState;
         channels.clear();
         try {
@@ -631,6 +633,33 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             context.close();
         }
 
+        @Override
+        public void setReadsPaused(boolean paused) {
+            io.netty.channel.Channel channel = context.channel();
+            if (!channel.isActive() || channel.config().isAutoRead() == !paused) {
+                return;
+            }
+            channel.config().setAutoRead(!paused);
+            if (paused) {
+                cancelReadPauseTimeout();
+                readPauseTimeout = context.executor().schedule(() -> {
+                    readPauseTimeout = null;
+                    if (channel.isActive() && !channel.config().isAutoRead()) {
+                        LOG.warn("connection={} remained read-paused for {} ms; closing to release "
+                                        + "transport resources", connectionId,
+                                properties.getMaxReadPause().toMillis());
+                        channel.close();
+                    }
+                }, properties.getMaxReadPause().toNanos(), TimeUnit.NANOSECONDS);
+            } else {
+                cancelReadPauseTimeout();
+                // Time spent intentionally not reading must not count as a missed client
+                // heartbeat as soon as the connection is allowed to make progress again.
+                lastInboundNanos = clock.getAsLong();
+                channel.read();
+            }
+        }
+
         private AmqpBroker.WriteFence fence(List<ChannelFuture> writes) {
             if (writes.isEmpty()) {
                 return AmqpBroker.WriteFence.completed();
@@ -826,6 +855,11 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             return;
         }
         long now = clock.getAsLong();
+        if (!context.channel().config().isAutoRead()) {
+            // Backpressure intentionally stopped reads. The peer's heartbeats are queued
+            // in the socket, not lost; do not expire the connection for our own pause.
+            lastInboundNanos = now;
+        }
         long expiryNanos = TimeUnit.SECONDS.toNanos((long) heartbeatSeconds * 2);
         long expiresAt = lastInboundNanos + expiryNanos;
         if (now >= expiresAt) {
@@ -860,6 +894,14 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private void cancelCloseOkTimeout() {
         ScheduledFuture<?> task = closeOkTimeout;
         closeOkTimeout = null;
+        if (task != null) {
+            task.cancel(false);
+        }
+    }
+
+    private void cancelReadPauseTimeout() {
+        ScheduledFuture<?> task = readPauseTimeout;
+        readPauseTimeout = null;
         if (task != null) {
             task.cancel(false);
         }
