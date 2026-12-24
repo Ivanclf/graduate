@@ -8,6 +8,7 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -73,7 +74,7 @@ public final class QueueLog implements AutoCloseable {
         boolean constructed = false;
         try {
             this.writerLock = tryAcquireWriterLock();
-            if (Files.exists(this.directory.resolve(LogStore.DELETION_MARKER))) {
+            if (LogStore.hasDeletionMarker(this.directory)) {
                 throw new PendingDeletionException(this.directory);
             }
             Recovery recovery = recover();
@@ -314,7 +315,8 @@ public final class QueueLog implements AutoCloseable {
         try {
             LogStore.writeDeletionMarker(directory);
         } catch (IOException failure) {
-            if (!Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER))) {
+            if (!Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER),
+                    LinkOption.NOFOLLOW_LINKS)) {
                 throw failure;
             }
             // The marker exists (possibly from a force error); the tombstone is present.

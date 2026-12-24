@@ -7,6 +7,7 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
@@ -162,7 +163,7 @@ public final class LogStore implements AutoCloseable {
                 throw new IOException("queue log is already open for writing; refusing deletion: " + directory);
             }
             try {
-                if (!Files.exists(marker)) {
+                if (!hasDeletionMarker(directory)) {
                     if (!createMarkerIfMissing) {
                         // Another store completed the pending cleanup and removed the
                         // marker (possibly creating a fresh generation). Do not touch it.
@@ -211,11 +212,27 @@ public final class LogStore implements AutoCloseable {
             try {
                 markerChannel.force(true);
             } catch (IOException forceFailure) {
-                if (!Files.isRegularFile(marker)) {
+                if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
                     throw forceFailure;
                 }
             }
         }
+    }
+
+    /**
+     * A deletion marker authorizes removing a whole generation only while it is the
+     * regular file this code writes. A directory, symlink or other special object with
+     * the same name is invalid state, not a tombstone: fail closed without deleting data.
+     */
+    static boolean hasDeletionMarker(Path directory) throws IOException {
+        Path marker = directory.resolve(DELETION_MARKER);
+        if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
+            throw new CorruptedLogException("deletion marker is not a regular file: " + marker);
+        }
+        return true;
     }
 
     @Override
