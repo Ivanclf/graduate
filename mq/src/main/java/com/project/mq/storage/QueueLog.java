@@ -83,6 +83,7 @@ public final class QueueLog implements AutoCloseable {
     private long reclaimedThrough;
     private boolean checkpointDirty;
     private boolean closed;
+    private long forceInvocations;
 
     public QueueLog(Path directory, LogConfig config) throws IOException {
         this(directory, config, CheckpointObserver.NONE);
@@ -108,7 +109,8 @@ public final class QueueLog implements AutoCloseable {
                 this.acknowledged.addAll(checkpoint.acknowledgedRanges());
             }
             DeliveryCheckpoint deliveryCheckpoint = DeliveryCheckpointFile.read(this.directory).orElse(null);
-            Recovery recovery = recover(checkpoint, deliveryCheckpoint);
+            DurableEndCheckpoint durableEndCheckpoint = DurableEndCheckpointFile.read(this.directory).orElse(null);
+            Recovery recovery = recover(checkpoint, deliveryCheckpoint, durableEndCheckpoint);
             this.segments.addAll(recovery.segments());
             this.nextSequence = recovery.nextSequence();
             this.recoveryReport = recovery.report();
@@ -321,6 +323,7 @@ public final class QueueLog implements AutoCloseable {
             if (segment == active && segment.appendChannel != null) {
                 FileChannel channel = segment.appendChannel;
                 try {
+                    forceInvocations++;
                     channel.force(true);
                 } catch (IOException failure) {
                     // A closed channel (for example ClosedByInterruptException) can never
@@ -333,6 +336,7 @@ public final class QueueLog implements AutoCloseable {
                 }
             } else {
                 try (FileChannel channel = FileChannel.open(segment.dataPath, StandardOpenOption.WRITE)) {
+                    forceInvocations++;
                     channel.force(true);
                 }
             }
@@ -351,6 +355,27 @@ public final class QueueLog implements AutoCloseable {
         ensureNotPoisoned();
         forceData();
         AckCheckpointFile.forceDirectory(directory);
+    }
+
+    /** Number of FileChannel.force(true) invocations made by {@link #forceData()} on this log. */
+    public synchronized long forceInvocations() {
+        return forceInvocations;
+    }
+
+    /**
+     * Makes the current log end durable before a positive publisher confirmation is sent.
+     *
+     * <p>Data and the directory entry are forced first, then a small independent checkpoint
+     * records the end as a lower bound. Recovery may observe a longer log (for example a
+     * newer unconfirmed append) but must reject a shorter one, including a whole newest
+     * segment that silently disappeared. The checkpoint is deliberately a side-car so
+     * older T05–T07 logs remain readable without inventing a durable publication.</p>
+     */
+    public synchronized void commitDurablePublication() throws IOException {
+        ensureOpen();
+        ensureNotPoisoned();
+        forceDataAndDirectory();
+        DurableEndCheckpointFile.write(directory, new DurableEndCheckpoint(nextSequence));
     }
 
     /**
@@ -395,6 +420,10 @@ public final class QueueLog implements AutoCloseable {
             return false;
         }
         return deliveryAttempts.contains(sequence);
+    }
+
+    synchronized boolean isOpen() {
+        return !closed;
     }
 
     /**
@@ -778,7 +807,8 @@ public final class QueueLog implements AutoCloseable {
         return found;
     }
 
-    private Recovery recover(AckCheckpoint checkpoint, DeliveryCheckpoint deliveryCheckpoint)
+    private Recovery recover(AckCheckpoint checkpoint, DeliveryCheckpoint deliveryCheckpoint,
+                             DurableEndCheckpoint durableEndCheckpoint)
             throws IOException {
         long checkpointBase = checkpoint == null ? 0 : checkpoint.reclaimedThrough();
         long checkpointNext = checkpoint == null ? 0 : checkpoint.nextSequence();
@@ -786,6 +816,7 @@ public final class QueueLog implements AutoCloseable {
         // previous or the atomically installed target checkpoint is the whole truth.
         Files.deleteIfExists(AckCheckpointFile.temporaryPath(directory));
         Files.deleteIfExists(DeliveryCheckpointFile.temporaryPath(directory));
+        Files.deleteIfExists(DurableEndCheckpointFile.temporaryPath(directory));
         List<Path> paths = new ArrayList<>();
         try (Stream<Path> files = Files.list(directory)) {
             files.filter(Files::isRegularFile)
@@ -793,6 +824,14 @@ public final class QueueLog implements AutoCloseable {
                     .forEach(paths::add);
         }
         paths.sort((left, right) -> left.getFileName().toString().compareTo(right.getFileName().toString()));
+
+        int recoverableTail = -1;
+        for (int index = 0; index < paths.size(); index++) {
+            long baseSequence = parseBaseSequence(paths.get(index));
+            if (baseSequence >= checkpointBase && Files.size(paths.get(index)) > 0) {
+                recoverableTail = index;
+            }
+        }
 
         /*
          * Read-only preflight over every surviving segment, including those a committed
@@ -809,7 +848,7 @@ public final class QueueLog implements AutoCloseable {
         for (int index = 0; index < paths.size(); index++) {
             Path dataPath = paths.get(index);
             long baseSequence = parseBaseSequence(dataPath);
-            boolean retainedNewest = index == paths.size() - 1 && baseSequence >= checkpointBase;
+            boolean retainedNewest = index == recoverableTail;
             ScanResult scan = scanSegment(dataPath, baseSequence, retainedNewest);
             scanned.add(new ScannedSegment(dataPath, indexPath(baseSequence), baseSequence, scan, retainedNewest));
         }
@@ -822,6 +861,11 @@ public final class QueueLog implements AutoCloseable {
                     throw new CorruptedLogException("checkpoint low watermark " + checkpointBase
                             + " splits segment " + segment.dataPath().getFileName() + " ending at seq " + end);
                 }
+                continue;
+            }
+            // A genuinely empty placeholder has no data to preserve and must not hide a
+            // recoverable invalid tail in the preceding non-empty segment.
+            if (segment.scan().bytes() == 0 && segment.scan().discardedTailBytes() == 0) {
                 continue;
             }
             if (segment.baseSequence() != recoveredNext) {
@@ -838,6 +882,10 @@ public final class QueueLog implements AutoCloseable {
         if (deliveryCheckpoint != null && deliveryCheckpoint.nextSequence() > recoveredNext) {
             throw new CorruptedLogException("delivery checkpoint records next sequence "
                     + deliveryCheckpoint.nextSequence() + " but the retained log ends at " + recoveredNext);
+        }
+        if (durableEndCheckpoint != null && durableEndCheckpoint.nextSequence() > recoveredNext) {
+            throw new CorruptedLogException("durable end checkpoint records next sequence "
+                    + durableEndCheckpoint.nextSequence() + " but the retained log ends at " + recoveredNext);
         }
 
         // Validation passed. A checkpoint below this low watermark authorises only fully

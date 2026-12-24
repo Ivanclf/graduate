@@ -7,6 +7,7 @@ import com.project.mq.protocol.AmqpCommand.BasicConsume;
 import com.project.mq.protocol.AmqpCommand.BasicDeliver;
 import com.project.mq.protocol.AmqpCommand.BasicGet;
 import com.project.mq.protocol.AmqpCommand.BasicGetOk;
+import com.project.mq.protocol.AmqpCommand.BasicNack;
 import com.project.mq.protocol.AmqpCommand.BasicPublish;
 import com.project.mq.protocol.AmqpCommand.BasicQos;
 import com.project.mq.protocol.AmqpCommand.BasicReject;
@@ -350,6 +351,85 @@ class CrashRecoveryIntegrationTest {
             assertEquals("last message", body(third, sink));
             assertFalse(third.redelivered());
             recovered.ack(session, new BasicAck(1, 3, true));
+        }
+    }
+
+    @Test
+    void durableAutoDeleteQueueSurvivesReopenUntilAConsumerWasEverObserved() throws Exception {
+        Path neverConsumed = tempDir.resolve("auto-never-consumed");
+        try (LogStore store = new LogStore(neverConsumed, LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), store);
+            RecordingSink sink = new RecordingSink();
+            AmqpBroker.ChannelSession session = broker.openChannel(1, 1, sink);
+            broker.declare(session, new QueueDeclare(1, 0, "auto.never", false, true, false, true, false,
+                    Map.of()));
+            broker.confirmSelect(session, new ConfirmSelect(1, false));
+            publish(broker, session, "auto.never", persistent("confirmed-auto"));
+            assertEquals(1, sink.commandsOf(BasicAck.class).size());
+        }
+        try (LogStore reopened = new LogStore(neverConsumed, LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), reopened);
+            RecordingSink sink = new RecordingSink();
+            AmqpBroker.ChannelSession session = broker.openChannel(2, 1, sink);
+            AmqpBroker.Declaration recovered = broker.declare(session,
+                    new QueueDeclare(1, 0, "auto.never", true, true, false, true, false, Map.of()));
+            assertEquals(1, recovered.messageCount(), "never-consumed auto-delete queue must not be deleted");
+            assertEquals("confirmed-auto", body(get(broker, sink, session, "auto.never", true), sink));
+        }
+
+        Path consumed = tempDir.resolve("auto-consumed");
+        try (LogStore store = new LogStore(consumed, LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), store);
+            RecordingSink sink = new RecordingSink();
+            AmqpBroker.ChannelSession session = broker.openChannel(3, 1, sink);
+            broker.declare(session, new QueueDeclare(1, 0, "auto.consumed", false, true, false, true, false,
+                    Map.of()));
+            publish(broker, session, "auto.consumed", persistent("seen"));
+            broker.consume(session, new BasicConsume(1, 0, "auto.consumed", "auto-consumer",
+                    false, true, false, false, Map.of()));
+            assertEquals(1, sink.commandsOf(BasicDeliver.class).size());
+            // Close the store without cancelling the consumer: a crash leaves the same
+            // lifecycle state behind, and the queue must not be resurrected.
+        }
+        try (LogStore reopened = new LogStore(consumed, LogConfig.defaults())) {
+            AmqpBroker broker = new AmqpBroker(properties(), reopened);
+            AmqpBroker.ChannelSession session = broker.openChannel(4, 1, new RecordingSink());
+            assertThrows(AmqpChannelException.class, () -> broker.declare(session,
+                    new QueueDeclare(1, 0, "auto.consumed", true, true, false, true, false, Map.of())));
+        }
+    }
+
+    @Test
+    void inMemoryDurablePersistentPublishIsNegativelyConfirmedAndNotEnqueued() {
+        AmqpBroker broker = new AmqpBroker(properties());
+        RecordingSink sink = new RecordingSink();
+        AmqpBroker.ChannelSession session = broker.openChannel(1, 1, sink);
+        broker.declare(session, new QueueDeclare(1, 0, "memory.durable", false, true, false, false, false,
+                Map.of()));
+        broker.confirmSelect(session, new ConfirmSelect(1, false));
+        publish(broker, session, "memory.durable", persistent("must-not-be-positively-confirmed"));
+
+        assertTrue(sink.commandsOf(BasicAck.class).isEmpty());
+        assertEquals(List.of(new BasicNack(1, 1, false, false)), sink.commandsOf(BasicNack.class));
+        assertEquals(0, broker.declare(session, new QueueDeclare(1, 0, "memory.durable", true, true,
+                false, false, false, Map.of())).messageCount());
+    }
+
+    @Test
+    void publisherConfirmWritesADurableEndLowerBoundAfterForcing() throws Exception {
+        Path root = tempDir.resolve("confirm-durable-end");
+        LogConfig config = new LogConfig(120, 4096, 1024 * 1024);
+        try (LogStore store = new LogStore(root, config)) {
+            AmqpBroker broker = new AmqpBroker(properties(), store);
+            RecordingSink sink = new RecordingSink();
+            AmqpBroker.ChannelSession session = broker.openChannel(1, 1, sink);
+            broker.declare(session, new QueueDeclare(1, 0, "confirmed.end", false, true, false, false,
+                    false, Map.of()));
+            broker.confirmSelect(session, new ConfirmSelect(1, false));
+            publish(broker, session, "confirmed.end", persistent("x".repeat(80)));
+            assertEquals(1, sink.commandsOf(BasicAck.class).size());
+            assertTrue(Files.isRegularFile(store.queueDirectory("confirmed.end")
+                    .resolve("durable-end.checkpoint")));
         }
     }
 

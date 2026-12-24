@@ -8,13 +8,17 @@ import com.project.mq.storage.QueueLog;
 import com.project.mq.storage.RecoveryReport;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -109,6 +113,7 @@ public final class WritePathBenchmark {
 
         StringBuilder rawCsv = new StringBuilder(RAW_HEADER).append('\n');
         StringBuilder summaryCsv = new StringBuilder(SUMMARY_HEADER).append('\n');
+        StringBuilder latencySamples = new StringBuilder("strategy,parameter,round,latency_index,latency_ns\n");
         System.out.printf(Locale.ROOT, "T06 benchmark label=%s rounds=%d appendsPerProducer=%d bodyBytes=%d%n",
                 label, rounds, appendsPerProducer, BODY_BYTES);
         try {
@@ -133,6 +138,7 @@ public final class WritePathBenchmark {
                     RoundRow row = new RoundRow(round, result, statistics, throughput(result));
                     rows.add(row);
                     rawCsv.append(rawRow(row)).append('\n');
+                    appendLatencySamples(latencySamples, variant, round, result.latenciesNs);
                     System.out.printf(Locale.ROOT,
                             "ROUND strategy=%s parameter=%d round=%d messages=%d fsync=%d "
                                     + "throughput_msg_s=%.1f p50_ms=%.4f p99_ms=%.4f max_ms=%.4f%n",
@@ -144,6 +150,7 @@ public final class WritePathBenchmark {
 
             Files.writeString(outputDirectory.resolve("raw-rounds.csv"), rawCsv);
             Files.writeString(outputDirectory.resolve("summary.csv"), summaryCsv);
+            Files.writeString(outputDirectory.resolve("latency-samples.csv"), latencySamples);
             Files.writeString(outputDirectory.resolve("metadata.txt"), metadata(label, rounds, appendsPerProducer));
             System.out.println("SUMMARY_BEGIN");
             System.out.print(summaryCsv);
@@ -178,6 +185,7 @@ public final class WritePathBenchmark {
         List<MessageContent> batch = new ArrayList<>(batchSize);
         long[] latencies = new long[totalMessages];
         long elapsed;
+        long forceCalls;
         try (QueueLog log = new QueueLog(directory, benchmarkConfig())) {
             long start = System.nanoTime();
             long done = start;
@@ -203,9 +211,9 @@ public final class WritePathBenchmark {
                         + " does not match durable messages " + totalMessages);
             }
             elapsed = done - start;
+            forceCalls = log.forceInvocations();
         }
-        long fsyncCalls = variant.kind == Kind.PAGE_CACHE ? 0 : appendsPerProducer;
-        return new RunResult(variant, totalMessages, appendsPerProducer, fsyncCalls, elapsed, latencies);
+        return new RunResult(variant, totalMessages, appendsPerProducer, forceCalls, elapsed, latencies);
     }
 
     private static RunResult runGroupCommit(Path directory, Variant variant, int appendsPerProducer,
@@ -225,6 +233,7 @@ public final class WritePathBenchmark {
         long elapsed;
         long groups;
         long committed;
+        long forceCalls;
         try (QueueLog log = new QueueLog(directory, benchmarkConfig());
              GroupCommitWriter writer = new GroupCommitWriter(log)) {
             for (int producer = 0; producer < producers; producer++) {
@@ -269,6 +278,7 @@ public final class WritePathBenchmark {
             elapsed = endNanos - startNanos;
             groups = writer.committedGroups();
             committed = writer.committedMessages();
+            forceCalls = log.forceInvocations();
         }
         if (committed != totalMessages) {
             throw new IllegalStateException("group commit acknowledged " + committed
@@ -282,7 +292,7 @@ public final class WritePathBenchmark {
             System.arraycopy(producerLatencies[producer], 0, latencies,
                     producer * appendsPerProducer, appendsPerProducer);
         }
-        return new RunResult(variant, totalMessages, groups, groups, elapsed, latencies);
+        return new RunResult(variant, totalMessages, groups, forceCalls, elapsed, latencies);
     }
 
     /**
@@ -309,6 +319,7 @@ public final class WritePathBenchmark {
         List<MessageContent> single = List.of(message);
         ReentrantLock admission = new ReentrantLock(true);
         long elapsed;
+        long forceCalls;
         try (QueueLog log = new QueueLog(directory, benchmarkConfig())) {
             for (int producer = 0; producer < producers; producer++) {
                 int index = producer;
@@ -360,13 +371,14 @@ public final class WritePathBenchmark {
             }
             long endNanos = Arrays.stream(finishedAt).max().orElseThrow();
             elapsed = endNanos - startNanos;
+            forceCalls = log.forceInvocations();
         }
         long[] latencies = new long[totalMessages];
         for (int producer = 0; producer < producers; producer++) {
             System.arraycopy(producerLatencies[producer], 0, latencies,
                     producer * appendsPerProducer, appendsPerProducer);
         }
-        return new RunResult(variant, totalMessages, totalMessages, totalMessages, elapsed, latencies);
+        return new RunResult(variant, totalMessages, totalMessages, forceCalls, elapsed, latencies);
     }
 
     private static void verifyRecovered(Path directory, RunResult result, MessageContent expected)
@@ -433,6 +445,17 @@ public final class WritePathBenchmark {
                 decimal(statistics.p99Ms(), 4), decimal(statistics.maxMs(), 4));
     }
 
+    private static void appendLatencySamples(StringBuilder out, Variant variant, int round,
+                                             long[] latenciesNs) {
+        for (int index = 0; index < latenciesNs.length; index++) {
+            out.append(variant.strategy()).append(',')
+                    .append(variant.parameter).append(',')
+                    .append(round).append(',')
+                    .append(index).append(',')
+                    .append(latenciesNs[index]).append('\n');
+        }
+    }
+
     private static String summaryRow(Variant variant, List<RoundRow> rows) {
         long messages = 0;
         long writeBatches = 0;
@@ -486,6 +509,8 @@ public final class WritePathBenchmark {
     }
 
     private static String metadata(String label, int rounds, int appendsPerProducer) {
+        String gitCommit = gitOutput("rev-parse", "HEAD");
+        String gitStatus = gitOutput("status", "--porcelain", "--untracked-files=no");
         return String.join(System.lineSeparator(),
                 "label=" + label,
                 "timestamp=" + Instant.now(),
@@ -506,6 +531,11 @@ public final class WritePathBenchmark {
                 "maxSegmentBytes=" + MAX_SEGMENT_BYTES,
                 "indexIntervalBytes=" + INDEX_INTERVAL_BYTES,
                 "variants=" + VARIANTS.stream().map(Variant::id).toList(),
+                "gitCommit=" + (gitCommit == null ? "unavailable" : gitCommit),
+                "gitWorktreeDirty=" + (gitStatus == null ? "unavailable" : !gitStatus.isEmpty()),
+                "benchmarkClassSha256=" + classSha256(),
+                "latencySamples=latency-samples.csv; one latency_ns row per message per round",
+                "fsyncCalls=instrumented QueueLog.forceData FileChannel.force(true) invocation count; not an OS syscall trace",
                 "forceCall=FileChannel.force(true) on dirty data segments",
                 "durableField=true means completion after forceData; indexes and directory entries are not forced",
                 "latency=producer hand-off to forceData completion; fixed batches timestamp each message "
@@ -513,6 +543,37 @@ public final class WritePathBenchmark {
                 "concurrentPerRecordControl=C producers share a fair ReentrantLock for one append plus "
                         + "its own forceData, with no group coordinator",
                 "throughput=successfully appended and acknowledged messages divided by round wall time");
+    }
+
+    private static String gitOutput(String... arguments) {
+        try {
+            String[] command = new String[arguments.length + 1];
+            command[0] = "git";
+            System.arraycopy(arguments, 0, command, 1, arguments.length);
+            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            byte[] output = process.getInputStream().readAllBytes();
+            if (!process.waitFor(5, TimeUnit.SECONDS) || process.exitValue() != 0) {
+                process.destroyForcibly();
+                return null;
+            }
+            return new String(output, StandardCharsets.UTF_8).trim();
+        } catch (IOException | InterruptedException unavailable) {
+            if (unavailable instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            return null;
+        }
+    }
+
+    private static String classSha256() {
+        try (InputStream input = WritePathBenchmark.class.getResourceAsStream("WritePathBenchmark.class")) {
+            if (input == null) {
+                return "unavailable";
+            }
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(input.readAllBytes()));
+        } catch (Exception unavailable) {
+            return "unavailable";
+        }
     }
 
     private static void deleteRecursively(Path root) throws IOException {

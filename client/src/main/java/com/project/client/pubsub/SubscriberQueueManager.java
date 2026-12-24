@@ -10,6 +10,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
 /**
@@ -39,6 +41,13 @@ import java.util.regex.Pattern;
  * <p>A declaration is recorded as pending before the remote call. If the response is lost
  * or does not name the requested queue, the subscriber is not published to, but the
  * manager retains the candidate so {@link #close()} can clean it up.</p>
+ *
+ * <p>Administrative broker calls for different subscriber identifiers proceed independently:
+ * a per-subscriber lock serializes one identifier's lifecycle, while the manager monitor only
+ * protects short in-memory snapshots. {@link #close()} is terminal for registration. A
+ * registration already in flight when close begins is never promoted to an active subscriber;
+ * its queue remains pending ownership so close can delete it. If close cannot delete every
+ * owned queue it retains that ownership and can be retried.</p>
  */
 public final class SubscriberQueueManager implements AutoCloseable {
 
@@ -50,6 +59,9 @@ public final class SubscriberQueueManager implements AutoCloseable {
     private final String instanceId;
     private final Map<String, SubscriberQueue> subscribers = new LinkedHashMap<>();
     private final Map<String, SubscriberQueue> pendingDeclarations = new LinkedHashMap<>();
+    private final Map<String, ReentrantLock> subscriberLocks = new ConcurrentHashMap<>();
+    private final ReentrantLock closeLock = new ReentrantLock();
+    private boolean closed;
 
     /**
      * Create an empty topology. No queue is declared until {@link #register(String)}.
@@ -73,29 +85,53 @@ public final class SubscriberQueueManager implements AutoCloseable {
      * its queue.
      *
      * @throws IllegalArgumentException if the identifier is invalid
-     * @throws IllegalStateException if the identifier is already registered or the broker
-     *         did not return the requested queue name
+     * @throws IllegalStateException if the manager is closed, the identifier is already
+     *         registered, or the broker did not return the requested queue name
      */
-    public synchronized SubscriberQueue register(String subscriberId) {
+    public SubscriberQueue register(String subscriberId) {
         if (subscriberId == null || !COMPONENT.matcher(subscriberId).matches()) {
             throw new IllegalArgumentException(
                     "subscriberId must match [A-Za-z0-9_-]{1,64}: " + subscriberId);
         }
-        if (subscribers.containsKey(subscriberId)) {
-            throw new IllegalStateException("subscriber '" + subscriberId + "' is already registered");
+        ReentrantLock subscriberLock = lockFor(subscriberId);
+        subscriberLock.lock();
+        try {
+            String queueName;
+            SubscriberQueue subscriber;
+            synchronized (this) {
+                if (closed) {
+                    throw new IllegalStateException("subscriber queue manager is closed");
+                }
+                if (subscribers.containsKey(subscriberId)) {
+                    throw new IllegalStateException(
+                            "subscriber '" + subscriberId + "' is already registered");
+                }
+                queueName = QUEUE_PREFIX + namespace + "." + instanceId + "." + subscriberId;
+                subscriber = pendingDeclarations.get(subscriberId);
+                if (subscriber == null) {
+                    subscriber = new SubscriberQueue(subscriberId, queueName);
+                }
+                pendingDeclarations.put(subscriberId, subscriber);
+            }
+            Queue queue = QueueBuilder.nonDurable(queueName).build();
+            String declared = admin.declareQueue(queue);
+            if (!queueName.equals(declared)) {
+                throw new IllegalStateException("broker returned '" + declared + "' while declaring '"
+                        + queueName + "'");
+            }
+            synchronized (this) {
+                if (closed) {
+                    // Keep pending ownership: the close that set closed waits for this
+                    // subscriber lock and will delete the queue before returning.
+                    throw new IllegalStateException("subscriber queue manager is closed");
+                }
+                pendingDeclarations.remove(subscriberId);
+                subscribers.put(subscriberId, subscriber);
+            }
+            return subscriber;
+        } finally {
+            subscriberLock.unlock();
         }
-        String queueName = QUEUE_PREFIX + namespace + "." + instanceId + "." + subscriberId;
-        Queue queue = QueueBuilder.nonDurable(queueName).build();
-        SubscriberQueue subscriber = new SubscriberQueue(subscriberId, queueName);
-        pendingDeclarations.put(subscriberId, subscriber);
-        String declared = admin.declareQueue(queue);
-        if (!queueName.equals(declared)) {
-            throw new IllegalStateException("broker returned '" + declared + "' while declaring '"
-                    + queueName + "'");
-        }
-        pendingDeclarations.remove(subscriberId);
-        subscribers.put(subscriberId, subscriber);
-        return subscriber;
     }
 
     /**
@@ -115,18 +151,32 @@ public final class SubscriberQueueManager implements AutoCloseable {
      *         does not confirm the deletion; {@code false} also covers an unknown outcome,
      *         so the subscriber is retained for a retry rather than treated as absent
      */
-    public synchronized boolean unregister(String subscriberId) {
-        SubscriberQueue subscriber = subscribers.get(subscriberId);
-        if (subscriber == null) {
+    public boolean unregister(String subscriberId) {
+        if (subscriberId == null) {
             return false;
         }
-        if (!admin.deleteQueue(subscriber.queueName())) {
-            throw new IllegalStateException("broker did not confirm deletion of subscriber '"
-                    + subscriberId + "' queue '" + subscriber.queueName()
-                    + "'; keeping ownership for retry");
+        ReentrantLock subscriberLock = lockFor(subscriberId);
+        subscriberLock.lock();
+        try {
+            SubscriberQueue subscriber;
+            synchronized (this) {
+                subscriber = subscribers.get(subscriberId);
+            }
+            if (subscriber == null) {
+                return false;
+            }
+            if (!admin.deleteQueue(subscriber.queueName())) {
+                throw new IllegalStateException("broker did not confirm deletion of subscriber '"
+                        + subscriberId + "' queue '" + subscriber.queueName()
+                        + "'; keeping ownership for retry");
+            }
+            synchronized (this) {
+                subscribers.remove(subscriberId);
+            }
+            return true;
+        } finally {
+            subscriberLock.unlock();
         }
-        subscribers.remove(subscriberId);
-        return true;
     }
 
     /**
@@ -137,57 +187,97 @@ public final class SubscriberQueueManager implements AutoCloseable {
      *
      * @return true if this manager was still tracking the subscriber
      */
-    public synchronized boolean forget(String subscriberId) {
-        boolean active = subscribers.remove(subscriberId) != null;
-        boolean pending = pendingDeclarations.remove(subscriberId) != null;
-        return active || pending;
+    public boolean forget(String subscriberId) {
+        if (subscriberId == null) {
+            return false;
+        }
+        ReentrantLock subscriberLock = lockFor(subscriberId);
+        subscriberLock.lock();
+        try {
+            synchronized (this) {
+                boolean active = subscribers.remove(subscriberId) != null;
+                boolean pending = pendingDeclarations.remove(subscriberId) != null;
+                return active || pending;
+            }
+        } finally {
+            subscriberLock.unlock();
+        }
     }
 
     /**
      * Delete all queues still owned by this manager, including declarations whose outcomes
-     * were never confirmed. Cleanup attempts every remaining subscriber; failures are
-     * rethrown after the remaining deletions were attempted.
+     * were never confirmed, and reject all later registrations. Cleanup waits for in-flight
+     * registrations and attempts every remaining subscriber; failures are rethrown after the
+     * remaining deletions were attempted, leaving ownership for a retry of close.
      */
     @Override
-    public synchronized void close() {
-        RuntimeException failure = null;
-        for (String subscriberId : new ArrayList<>(subscribers.keySet())) {
-            try {
-                unregister(subscriberId);
-            } catch (RuntimeException error) {
-                if (failure == null) {
-                    failure = error;
-                } else {
-                    failure.addSuppressed(error);
+    public void close() {
+        closeLock.lock();
+        try {
+            List<String> activeSubscriberIds;
+            List<String> pendingSubscriberIds;
+            synchronized (this) {
+                closed = true;
+                activeSubscriberIds = new ArrayList<>(subscribers.keySet());
+                pendingSubscriberIds = new ArrayList<>(pendingDeclarations.keySet());
+            }
+            RuntimeException failure = null;
+            for (String subscriberId : activeSubscriberIds) {
+                try {
+                    unregister(subscriberId);
+                } catch (RuntimeException error) {
+                    failure = recordFailure(failure, error);
                 }
             }
-        }
-        for (String subscriberId : new ArrayList<>(pendingDeclarations.keySet())) {
-            try {
-                deletePending(subscriberId);
-            } catch (RuntimeException error) {
-                if (failure == null) {
-                    failure = error;
-                } else {
-                    failure.addSuppressed(error);
+            for (String subscriberId : pendingSubscriberIds) {
+                try {
+                    deletePending(subscriberId);
+                } catch (RuntimeException error) {
+                    failure = recordFailure(failure, error);
                 }
             }
-        }
-        if (failure != null) {
-            throw failure;
+            if (failure != null) {
+                throw failure;
+            }
+        } finally {
+            closeLock.unlock();
         }
     }
 
     private void deletePending(String subscriberId) {
-        SubscriberQueue pending = pendingDeclarations.get(subscriberId);
-        if (pending == null) {
-            return;
+        ReentrantLock subscriberLock = lockFor(subscriberId);
+        subscriberLock.lock();
+        try {
+            SubscriberQueue pending;
+            synchronized (this) {
+                pending = pendingDeclarations.get(subscriberId);
+            }
+            if (pending == null) {
+                return;
+            }
+            if (!admin.deleteQueue(pending.queueName())) {
+                throw new IllegalStateException(
+                        "broker did not confirm deletion of unconfirmed subscriber '"
+                                + subscriberId + "' queue '" + pending.queueName()
+                                + "'; keeping pending ownership for retry");
+            }
+            synchronized (this) {
+                pendingDeclarations.remove(subscriberId);
+            }
+        } finally {
+            subscriberLock.unlock();
         }
-        if (!admin.deleteQueue(pending.queueName())) {
-            throw new IllegalStateException("broker did not confirm deletion of unconfirmed subscriber '"
-                    + subscriberId + "' queue '" + pending.queueName()
-                    + "'; keeping pending ownership for retry");
+    }
+
+    private ReentrantLock lockFor(String subscriberId) {
+        return subscriberLocks.computeIfAbsent(subscriberId, ignored -> new ReentrantLock());
+    }
+
+    private static RuntimeException recordFailure(RuntimeException failure, RuntimeException error) {
+        if (failure == null) {
+            return error;
         }
-        pendingDeclarations.remove(subscriberId);
+        failure.addSuppressed(error);
+        return failure;
     }
 }

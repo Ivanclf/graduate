@@ -6,6 +6,7 @@ import com.project.mq.protocol.AmqpChannelException;
 import com.project.mq.protocol.AmqpConstants;
 import com.project.mq.protocol.AmqpContentHeader;
 import com.project.mq.protocol.AmqpFrame;
+import com.project.mq.protocol.AmqpFrameDecoder;
 import com.project.mq.protocol.AmqpFrameEncoder;
 import com.project.mq.protocol.AmqpFrameType;
 import com.project.mq.protocol.AmqpMethod;
@@ -25,13 +26,18 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -110,9 +116,14 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         cancelHeartbeat();
         cancelHandshakeTimeout();
         cancelCloseOkTimeout();
-        broker.connectionClosed(connectionId);
-        channels.clear();
         state = nextState;
+        channels.clear();
+        try {
+            broker.connectionClosed(connectionId);
+        } catch (RuntimeException failure) {
+            LOG.warn("connection={} cleanup failed; terminal transport state is preserved", connectionId,
+                    failure);
+        }
     }
 
     @Override
@@ -324,6 +335,10 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         AmqpFrameEncoder encoder = context.pipeline().get(AmqpFrameEncoder.class);
         if (encoder != null) {
             encoder.setMaxFrameSize(negotiatedFrameMax);
+        }
+        AmqpFrameDecoder decoder = context.pipeline().get(AmqpFrameDecoder.class);
+        if (decoder != null) {
+            decoder.setMaxFrameSize(negotiatedFrameMax);
         }
         state = State.AWAIT_OPEN;
         LOG.debug("connection={} negotiated channel-max={} frame-max={} heartbeat={}s",
@@ -537,6 +552,11 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
     private void sendContent(ChannelHandlerContext context, int channel, byte[] headerPayload,
                              byte[] body) {
+        writeContent(context, channel, headerPayload, body);
+    }
+
+    private List<ChannelFuture> writeContent(ChannelHandlerContext context, int channel,
+                                             byte[] headerPayload, byte[] body) {
         if ((long) headerPayload.length + AmqpConstants.FRAME_OVERHEAD > negotiatedFrameMax) {
             throw new IllegalStateException("Outbound content header wire size "
                     + ((long) headerPayload.length + AmqpConstants.FRAME_OVERHEAD)
@@ -544,15 +564,17 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
         LOG.debug("connection={} SEND content-header channel={} payloadSize={} bodySize={}",
                 connectionId, channel, headerPayload.length, body.length);
-        writeFrame(context, new AmqpFrame(AmqpFrameType.HEADER, channel, headerPayload));
+        List<ChannelFuture> writes = new ArrayList<>(1 + (body.length + 1023) / 1024);
+        writes.add(writeFrame(context, new AmqpFrame(AmqpFrameType.HEADER, channel, headerPayload)));
         int maxPayload = negotiatedFrameMax - AmqpConstants.FRAME_OVERHEAD;
         for (int offset = 0; offset < body.length; offset += maxPayload) {
             int length = Math.min(maxPayload, body.length - offset);
             byte[] fragment = Arrays.copyOfRange(body, offset, offset + length);
             LOG.debug("connection={} SEND content-body channel={} payloadSize={}", connectionId,
                     channel, fragment.length);
-            writeFrame(context, new AmqpFrame(AmqpFrameType.BODY, channel, fragment));
+            writes.add(writeFrame(context, new AmqpFrame(AmqpFrameType.BODY, channel, fragment)));
         }
+        return writes;
     }
 
     private final class ChannelSink implements AmqpBroker.Sink {
@@ -579,6 +601,20 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
 
         @Override
+        public AmqpBroker.WriteFence sendTracked(AmqpCommand command) {
+            if (command.channel() != channel) {
+                throw new IllegalArgumentException("Broker command for channel " + command.channel()
+                        + " sent through channel " + channel);
+            }
+            return fence(List.of(AmqpConnectionHandler.this.send(context, command)));
+        }
+
+        @Override
+        public AmqpBroker.WriteFence sendContentTracked(byte[] headerPayload, byte[] body) {
+            return fence(writeContent(context, channel, headerPayload, body));
+        }
+
+        @Override
         public boolean isActive() {
             return context.channel().isActive();
         }
@@ -586,6 +622,43 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         @Override
         public int maxFrameSize() {
             return negotiatedFrameMax;
+        }
+
+        @Override
+        public void fail(Throwable cause) {
+            LOG.warn("connection={} closing after an outbound delivery failed: {}",
+                    connectionId, cause == null ? "unknown failure" : cause.getMessage());
+            context.close();
+        }
+
+        private AmqpBroker.WriteFence fence(List<ChannelFuture> writes) {
+            if (writes.isEmpty()) {
+                return AmqpBroker.WriteFence.completed();
+            }
+            return (success, failure) -> {
+                AtomicInteger remaining = new AtomicInteger(writes.size());
+                AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+                for (ChannelFuture future : writes) {
+                    future.addListener(completed -> {
+                        if (!completed.isSuccess()) {
+                            firstFailure.compareAndSet(null, completed.cause());
+                        }
+                        if (remaining.decrementAndGet() == 0) {
+                            try {
+                                Throwable error = firstFailure.get();
+                                if (error == null) {
+                                    success.run();
+                                } else {
+                                    failure.accept(error);
+                                }
+                            } catch (RuntimeException callbackFailure) {
+                                LOG.warn("connection={} outbound completion callback failed",
+                                        connectionId, callbackFailure);
+                            }
+                        }
+                    });
+                }
+            };
         }
     }
 

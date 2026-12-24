@@ -8,10 +8,20 @@ import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.core.QueueInformation;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -20,6 +30,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SubscriberQueueManagerTest {
+
+    private static final long TIMEOUT_SECONDS = 5;
 
     @Test
     void registerDeclaresAnIndependentNonDurableQueueForEverySubscriber() {
@@ -308,6 +320,176 @@ class SubscriberQueueManagerTest {
         assertEquals(List.of("declare:" + manager.subscribers().get(0).queueName()), admin.operations);
     }
 
+    @Test
+    void blockedBobDeclareDoesNotDelaySnapshotsOrUnregisteringAlice() throws Exception {
+        BlockingAmqpAdmin admin = new BlockingAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        SubscriberQueue alice = manager.register("alice");
+        CountDownLatch bobDeclareEntered = new CountDownLatch(1);
+        CountDownLatch releaseBobDeclare = new CountDownLatch(1);
+        admin.blockDeclare("bob", bobDeclareEntered, releaseBobDeclare);
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        try {
+            Future<SubscriberQueue> bobFuture = executor.submit(() -> manager.register("bob"));
+            assertTrue(bobDeclareEntered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    "bob's declare must reach the admin before checking cross-subscriber progress");
+
+            Future<List<SubscriberQueue>> snapshotFuture = executor.submit(manager::subscribers);
+            assertEquals(List.of(alice), await(snapshotFuture,
+                    "subscribers() must not wait for bob's blocked declare"));
+
+            Future<Boolean> unregisterFuture = executor.submit(() -> manager.unregister("alice"));
+            assertTrue(await(unregisterFuture,
+                    "unregister(alice) must not wait for bob's blocked declare"));
+            assertFalse(admin.queues.containsKey(alice.queueName()),
+                    "alice's queue must already be deleted while bob is still blocked");
+            assertTrue(manager.subscribers().isEmpty());
+            assertFalse(bobFuture.isDone(), "bob's registration must still be waiting at the admin gate");
+
+            Future<SubscriberQueue> charlieFuture = executor.submit(() -> manager.register("charlie"));
+            SubscriberQueue charlie = await(charlieFuture,
+                    "registering another subscriber must not wait for bob's blocked declare");
+            assertEquals(List.of(charlie), manager.subscribers());
+
+            releaseBobDeclare.countDown();
+            SubscriberQueue bob = bobFuture.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            assertEquals(List.of(charlie, bob), manager.subscribers());
+            assertTrue(admin.queues.containsKey(bob.queueName()));
+            manager.close();
+            assertTrue(admin.queues.isEmpty());
+        } finally {
+            releaseBobDeclare.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void registerAfterCloseThrowsWithoutDeclaringAQueue() {
+        BlockingAmqpAdmin admin = new BlockingAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        manager.close();
+        int operationsAfterClose = admin.operationsSnapshot().size();
+
+        assertThrows(IllegalStateException.class, () -> manager.register("alice"));
+        assertThrows(IllegalStateException.class, () -> manager.register("bob"));
+
+        assertTrue(manager.subscribers().isEmpty());
+        assertTrue(admin.queues.isEmpty());
+        assertEquals(operationsAfterClose, admin.operationsSnapshot().size(),
+                "a rejected registration must not reach AmqpAdmin");
+        manager.close();
+    }
+
+    @Test
+    void closeDuringBlockedRegisterCleansItsQueueAndNeverPublishesItAsActive() throws Exception {
+        BlockingAmqpAdmin admin = new BlockingAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        SubscriberQueue alice = manager.register("alice");
+
+        CountDownLatch bobDeclareEntered = new CountDownLatch(1);
+        CountDownLatch releaseBobDeclare = new CountDownLatch(1);
+        admin.blockDeclare("bob", bobDeclareEntered, releaseBobDeclare);
+        CountDownLatch aliceDeleteEntered = new CountDownLatch(1);
+        CountDownLatch releaseAliceDelete = new CountDownLatch(1);
+        admin.blockDelete("alice", aliceDeleteEntered, releaseAliceDelete);
+
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        try {
+            Future<SubscriberQueue> bobFuture = executor.submit(() -> manager.register("bob"));
+            assertTrue(bobDeclareEntered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    "bob's declare must be in flight before close starts");
+
+            Future<?> closeFuture = executor.submit(manager::close);
+            assertTrue(aliceDeleteEntered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    "close must become terminal and start deleting alice while bob's declare is blocked");
+
+            Future<SubscriberQueue> lateRegister = executor.submit(() -> manager.register("late"));
+            Throwable lateFailure = failureOf(lateRegister,
+                    "register after close must fail without waiting for bob's blocked declare");
+            assertTrue(lateFailure instanceof IllegalStateException,
+                    "register after close must throw IllegalStateException but got " + lateFailure);
+            assertFalse(admin.operationsSnapshot().stream().anyMatch(op -> op.endsWith(".late")),
+                    "a rejected late registration must not reach AmqpAdmin");
+
+            releaseBobDeclare.countDown();
+            Throwable bobFailure = failureOf(bobFuture,
+                    "the in-flight registration must fail after close instead of returning a subscriber");
+            assertTrue(bobFailure instanceof IllegalStateException,
+                    "in-flight register must throw IllegalStateException but got " + bobFailure);
+            assertFalse(manager.subscribers().stream().anyMatch(s -> s.subscriberId().equals("bob")),
+                    "the in-flight registration must never become an active subscriber after close");
+
+            releaseAliceDelete.countDown();
+            closeFuture.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            assertTrue(admin.queues.isEmpty(), "close must delete both alice's and bob's queues");
+            assertTrue(manager.subscribers().isEmpty());
+            List<String> operations = admin.operationsSnapshot();
+            String bobDeclare = operations.stream()
+                    .filter(op -> op.startsWith("declare:") && op.endsWith(".bob"))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("bob's declare must have been attempted: " + operations));
+            String bobQueueName = bobDeclare.substring("declare:".length());
+            assertTrue(operations.contains("delete:" + bobQueueName),
+                    "close must delete the queue created by the pre-close in-flight registration: " + operations);
+            assertEquals(1, operations.stream().filter(op -> op.equals("delete:" + bobQueueName)).count(),
+                    "the raced queue must be deleted exactly once: " + operations);
+            assertFalse(operations.stream().anyMatch(op -> op.endsWith(".late")),
+                    "a rejected late registration must never be declared or deleted");
+        } finally {
+            releaseBobDeclare.countDown();
+            releaseAliceDelete.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void failedCloseRemainsTerminalAndCanRetryCleanup() {
+        BlockingAmqpAdmin admin = new BlockingAmqpAdmin();
+        SubscriberQueueManager manager = new SubscriberQueueManager(admin, "orders");
+        SubscriberQueue alice = manager.register("alice");
+        admin.failNextDelete();
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class, manager::close);
+        assertTrue(failure.getMessage().contains(alice.queueName()), failure.getMessage());
+        assertTrue(admin.queues.containsKey(alice.queueName()),
+                "a failed delete must keep ownership for a later retry");
+
+        assertThrows(IllegalStateException.class, () -> manager.register("bob"));
+        assertFalse(admin.operationsSnapshot().stream().anyMatch(op -> op.endsWith(".bob")),
+                "a failed close is still terminal and must not allow a new declaration");
+        assertTrue(admin.queues.containsKey(alice.queueName()));
+
+        manager.close();
+
+        assertTrue(admin.queues.isEmpty());
+        assertTrue(manager.subscribers().isEmpty());
+        assertThrows(IllegalStateException.class, () -> manager.register("bob"));
+        assertFalse(admin.operationsSnapshot().stream().anyMatch(op -> op.endsWith(".bob")));
+        manager.close();
+    }
+
+    private static <T> T await(Future<T> future, String failureMessage) throws Exception {
+        try {
+            return future.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException timeout) {
+            throw new AssertionError(failureMessage, timeout);
+        }
+    }
+
+    private static Throwable failureOf(Future<?> future, String failureMessage) throws Exception {
+        try {
+            future.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (ExecutionException expected) {
+            return expected.getCause();
+        } catch (TimeoutException timeout) {
+            throw new AssertionError(failureMessage, timeout);
+        }
+        throw new AssertionError(failureMessage);
+    }
+
     private static final class InMemoryAmqpAdmin implements AmqpAdmin {
 
         private final Map<String, Queue> queues = new LinkedHashMap<>();
@@ -346,6 +528,131 @@ class SubscriberQueueManagerTest {
             }
             queues.remove(queueName);
             return true;
+        }
+
+        @Override
+        public void declareExchange(Exchange exchange) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean deleteExchange(String exchangeName) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Queue declareQueue() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void deleteQueue(String queueName, boolean unused, boolean empty) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void purgeQueue(String queueName, boolean noWait) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int purgeQueue(String queueName) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void declareBinding(Binding binding) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void removeBinding(Binding binding) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Properties getQueueProperties(String queueName) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public QueueInformation getQueueInfo(String queueName) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /**
+     * Test double whose admin calls block independently: waiting for one queue name never
+     * holds a shared admin lock, so the test can prove that unrelated RPCs complete.
+     */
+    private static final class BlockingAmqpAdmin implements AmqpAdmin {
+
+        private final Map<String, Queue> queues = new ConcurrentHashMap<>();
+        private final List<String> operations = Collections.synchronizedList(new ArrayList<>());
+        private final Map<String, Gate> declareGates = new ConcurrentHashMap<>();
+        private final Map<String, Gate> deleteGates = new ConcurrentHashMap<>();
+        private final AtomicBoolean failNextDelete = new AtomicBoolean();
+
+        void blockDeclare(String subscriberId, CountDownLatch entered, CountDownLatch release) {
+            declareGates.put(subscriberId, new Gate(entered, release));
+        }
+
+        void blockDelete(String subscriberId, CountDownLatch entered, CountDownLatch release) {
+            deleteGates.put(subscriberId, new Gate(entered, release));
+        }
+
+        void failNextDelete() {
+            failNextDelete.set(true);
+        }
+
+        List<String> operationsSnapshot() {
+            synchronized (operations) {
+                return List.copyOf(operations);
+            }
+        }
+
+        @Override
+        public String declareQueue(Queue queue) {
+            operations.add("declare:" + queue.getName());
+            Gate gate = declareGates.get(subscriberSuffix(queue.getName()));
+            if (gate != null) {
+                gate.await();
+            }
+            queues.put(queue.getName(), queue);
+            return queue.getName();
+        }
+
+        @Override
+        public boolean deleteQueue(String queueName) {
+            operations.add("delete:" + queueName);
+            Gate gate = deleteGates.get(subscriberSuffix(queueName));
+            if (gate != null) {
+                gate.await();
+            }
+            if (failNextDelete.compareAndSet(true, false)) {
+                return false;
+            }
+            queues.remove(queueName);
+            return true;
+        }
+
+        private static String subscriberSuffix(String queueName) {
+            return queueName.substring(queueName.lastIndexOf('.') + 1);
+        }
+
+        private record Gate(CountDownLatch entered, CountDownLatch release) {
+
+            void await() {
+                entered.countDown();
+                try {
+                    if (!release.await(30, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("test gate was not released");
+                    }
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted while waiting at test gate", error);
+                }
+            }
         }
 
         @Override

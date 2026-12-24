@@ -50,6 +50,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Server-wide in-memory queues and per-channel delivery state for T03.
@@ -89,6 +91,7 @@ final class AmqpBroker {
     private final Set<ChannelSession> channels = new LinkedHashSet<>();
     private final Map<Long, PendingBudget> pendingByConnection = new HashMap<>();
     private final Set<String> pendingStorageDeletes = new LinkedHashSet<>();
+    private boolean pumping;
 
     AmqpBroker(AmqpServerProperties properties) {
         this(properties, null);
@@ -128,7 +131,16 @@ final class AmqpBroker {
             throw new IllegalStateException("cannot read durable queue metadata", failure);
         }
         for (QueueDefinition definition : definitions) {
-            if (definition.exclusive() || definition.autoDelete()) {
+            boolean discard = definition.exclusive();
+            if (!discard && definition.autoDelete()) {
+                try {
+                    discard = logStore.durableQueueHadConsumer(definition.name());
+                } catch (IOException failure) {
+                    throw new IllegalStateException("cannot read durable queue lifecycle state '"
+                            + definition.name() + "'", failure);
+                }
+            }
+            if (discard) {
                 try {
                     logStore.deleteQueue(definition.name());
                 } catch (IOException failure) {
@@ -141,7 +153,7 @@ final class AmqpBroker {
             QueueLog log;
             try {
                 log = logStore.openQueue(definition.name());
-                QueueState queue = new QueueState(definition.name(), true, false, false,
+                QueueState queue = new QueueState(definition.name(), true, false, definition.autoDelete(),
                         definition.arguments(), -1, log);
                 for (long sequence = log.reclaimedThrough(); sequence < log.nextSequence(); sequence++) {
                     if (log.isAcknowledged(sequence)) {
@@ -187,6 +199,30 @@ final class AmqpBroker {
         boolean isActive();
 
         int maxFrameSize();
+
+        /** Default test/direct sinks complete synchronously; the real channel overrides this. */
+        default WriteFence sendTracked(AmqpCommand command) {
+            send(command);
+            return WriteFence.completed();
+        }
+
+        default WriteFence sendContentTracked(byte[] headerPayload, byte[] body) {
+            sendContent(headerPayload, body);
+            return WriteFence.completed();
+        }
+
+        /** Close the owning transport after an outbound delivery failure. */
+        default void fail(Throwable cause) {
+        }
+    }
+
+    @FunctionalInterface
+    interface WriteFence {
+        void onComplete(Runnable success, java.util.function.Consumer<Throwable> failure);
+
+        static WriteFence completed() {
+            return (success, failure) -> success.run();
+        }
     }
 
     record Declaration(String queue, long messageCount, long consumerCount) {
@@ -202,6 +238,8 @@ final class AmqpBroker {
         private final Sink sink;
         private final Map<String, Consumer> consumers = new LinkedHashMap<>();
         private final LinkedHashMap<Long, Unacked> unacked = new LinkedHashMap<>();
+        /** noAck deliveries whose complete outbound write has not completed yet. */
+        private final Map<Long, PendingNoAck> pendingNoAcks = new LinkedHashMap<>();
         private long nextDeliveryTag = 1;
         private int defaultConsumerPrefetch;
         private int globalPrefetch;
@@ -294,6 +332,18 @@ final class AmqpBroker {
         private Unacked(long tag, Consumer consumer, QueueState queue, Message message) {
             this.tag = tag;
             this.consumer = consumer;
+            this.queue = queue;
+            this.message = message;
+        }
+    }
+
+    private static final class PendingNoAck {
+        private final long tag;
+        private final QueueState queue;
+        private final Message message;
+
+        private PendingNoAck(long tag, QueueState queue, Message message) {
+            this.tag = tag;
             this.queue = queue;
             this.message = message;
         }
@@ -398,6 +448,10 @@ final class AmqpBroker {
 
     /** Release consumers, pending content and unacked deliveries before sending channel.close. */
     synchronized void releaseChannel(ChannelSession session) {
+        releaseChannel(session, true);
+    }
+
+    private void releaseChannel(ChannelSession session, boolean pumpAfterRelease) {
         if (session.released) {
             return;
         }
@@ -414,11 +468,18 @@ final class AmqpBroker {
         session.consumers.clear();
 
         requeueUnacked(session, affected);
+        requeuePendingNoAcks(session, affected);
         session.globalOutstanding = 0;
         for (QueueState queue : affected) {
             autoDeleteIfNeeded(queue);
         }
-        pumpAffected(affected);
+        if (pumpAfterRelease) {
+            try {
+                pumpAffected(affected);
+            } catch (RuntimeException failure) {
+                LOG.warn("failed to resume deliveries after releasing a channel; cleanup continues", failure);
+            }
+        }
     }
 
     /** Clean every channel owned by a closing or failed connection. Idempotent. */
@@ -431,8 +492,13 @@ final class AmqpBroker {
             }
         }
         for (ChannelSession session : owned) {
-            releaseChannel(session);
-            channels.remove(session);
+            try {
+                releaseChannel(session);
+            } catch (RuntimeException failure) {
+                LOG.warn("failed to release a channel while closing connection; continuing cleanup", failure);
+            } finally {
+                channels.remove(session);
+            }
         }
         for (QueueState queue : new ArrayList<>(queues.values())) {
             if (queue.exclusive && queue.ownerConnectionId == connectionId) {
@@ -605,6 +671,17 @@ final class AmqpBroker {
                 session.defaultConsumerPrefetch);
         session.consumers.put(tag, consumer);
         queue.consumers.add(consumer);
+        if (queue.log != null && queue.autoDelete && !queue.hadConsumer) {
+            try {
+                logStore.markDurableQueueHadConsumer(queue.name);
+            } catch (IOException failure) {
+                session.consumers.remove(tag);
+                queue.consumers.remove(consumer);
+                queue.nextConsumer = 0;
+                throw AmqpProtocolException.internalError(
+                        "cannot persist durable auto-delete lifecycle for queue '" + queue.name + "'");
+            }
+        }
         queue.hadConsumer = true;
         if (!command.noWait()) {
             session.sink.send(new BasicConsumeOk(session.channel, tag));
@@ -763,8 +840,16 @@ final class AmqpBroker {
             confirmPublished(session, confirmSequence);
             return;
         }
+        requireQueueAccess(session, queue, command.method());
         long logSequence = -1;
         boolean confirmSelected = confirmSequence >= 0;
+        if (confirmSelected && queue.durable && pending.header.isPersistent() && queue.log == null) {
+            // An in-memory broker cannot make a durable publication durable. A positive
+            // publisher confirm is a persistence promise here, so refuse it rather than
+            // acknowledging a copy that a restart would lose.
+            session.sink.send(new BasicNack(session.channel, confirmSequence, false, false));
+            return;
+        }
         if (queue.log != null && pending.captureContent) {
             try {
                 logSequence = queue.log.append(new MessageContent(pending.contentFrames));
@@ -772,7 +857,7 @@ final class AmqpBroker {
                     // A positive publisher confirm is a durability boundary, not merely a
                     // successful FileChannel.write: the data and a new segment's POSIX
                     // directory entry must both be forced before the ack is emitted.
-                    queue.log.forceDataAndDirectory();
+                    queue.log.commitDurablePublication();
                 }
             } catch (IOException failure) {
                 if (logSequence >= 0) {
@@ -844,21 +929,37 @@ final class AmqpBroker {
                     command.method().classId(), command.method().methodId());
         }
         long tag = allocateDeliveryTag(session);
+        try {
+            recordDeliveryAttempt(queue, message);
+        } catch (RuntimeException failure) {
+            queue.ready.addFirst(message);
+            throw failure;
+        }
+        final PendingNoAck pendingNoAck;
         if (!command.noAck()) {
-            try {
-                recordDeliveryAttempt(queue, message);
-            } catch (RuntimeException failure) {
-                queue.ready.addFirst(message);
-                throw failure;
-            }
             session.unacked.put(tag, new Unacked(tag, null, queue, message));
+            pendingNoAck = null;
+        } else {
+            pendingNoAck = new PendingNoAck(tag, queue, message);
+            session.pendingNoAcks.put(tag, pendingNoAck);
         }
-        session.sink.send(new BasicGetOk(session.channel, tag, message.redelivered,
-                message.exchange, message.routingKey, queue.ready.size()));
-        session.sink.sendContent(message.header, message.body);
-        if (command.noAck()) {
-            acknowledgeImmediately(queue, message);
+        WriteFence methodWrite;
+        WriteFence contentWrite;
+        try {
+            methodWrite = session.sink.sendTracked(new BasicGetOk(session.channel, tag,
+                    message.redelivered, message.exchange, message.routingKey, queue.ready.size()));
+            contentWrite = session.sink.sendContentTracked(message.header, message.body);
+        } catch (RuntimeException failure) {
+            failSession(session, failure);
+            return;
         }
+        observeWrites(methodWrite, contentWrite,
+                () -> {
+                    if (pendingNoAck != null) {
+                        completeNoAckDelivery(session, pendingNoAck);
+                    }
+                },
+                failure -> failSession(session, failure));
     }
 
     synchronized void ack(ChannelSession session, BasicAck command) {
@@ -980,36 +1081,49 @@ final class AmqpBroker {
     }
 
     private void pump(QueueState queue) {
-        while (deliverOne(queue)) {
-            // Drain this queue until its consumers or the channel window cannot take more.
+        boolean outermost = !pumping;
+        if (outermost) {
+            pumping = true;
+        }
+        try {
+            while (deliverOne(queue)) {
+                // Drain this queue until its consumers or the channel window cannot take more.
+            }
+        } finally {
+            if (outermost) {
+                pumping = false;
+            }
         }
     }
 
     private boolean deliverOne(QueueState queue) {
-        if (queue.deleted || queues.get(queue.name) != queue || queue.ready.isEmpty()
-                || queue.consumers.isEmpty()) {
-            return false;
-        }
-        int size = queue.consumers.size();
-        Consumer chosen = null;
-        for (int offset = 0; offset < size; offset++) {
-            int index = (queue.nextConsumer + offset) % size;
-            Consumer candidate = queue.consumers.get(index);
-            if (canAccept(candidate, queue.ready.peekFirst())) {
-                chosen = candidate;
-                queue.nextConsumer = (index + 1) % size;
-                break;
+        while (!queue.deleted && queues.get(queue.name) == queue && !queue.ready.isEmpty()
+                && !queue.consumers.isEmpty()) {
+            int size = queue.consumers.size();
+            Consumer chosen = null;
+            for (int offset = 0; offset < size; offset++) {
+                int index = (queue.nextConsumer + offset) % size;
+                Consumer candidate = queue.consumers.get(index);
+                if (canAccept(candidate, queue.ready.peekFirst())) {
+                    chosen = candidate;
+                    queue.nextConsumer = (index + 1) % size;
+                    break;
+                }
+            }
+            if (chosen == null) {
+                return false;
+            }
+            Message message = queue.ready.removeFirst();
+            if (!deliver(chosen, message)) {
+                // The failed consumer was released and the message put back at the head.
+                // Try another consumer on subsequent iterations without re-entering pump.
+                continue;
+            }
+            if (!chosen.noAck && chosen.channel.globalPrefetch > 0) {
+                chosen.channel.lastGlobalDeliveryQueue = queue;
             }
         }
-        if (chosen == null) {
-            return false;
-        }
-        Message message = queue.ready.removeFirst();
-        deliver(chosen, message);
-        if (!chosen.noAck && chosen.channel.globalPrefetch > 0) {
-            chosen.channel.lastGlobalDeliveryQueue = queue;
-        }
-        return true;
+        return false;
     }
 
     private boolean canAccept(Consumer consumer, Message message) {
@@ -1030,29 +1144,106 @@ final class AmqpBroker {
         return (long) message.header.length + AmqpConstants.FRAME_OVERHEAD <= session.sink.maxFrameSize();
     }
 
-    private void deliver(Consumer consumer, Message message) {
+    private boolean deliver(Consumer consumer, Message message) {
         ChannelSession session = consumer.channel;
+        try {
+            recordDeliveryAttempt(consumer.queue, message);
+        } catch (RuntimeException failure) {
+            consumer.queue.ready.addFirst(message);
+            failSession(session, failure);
+            return false;
+        }
+        long tag;
+        try {
+            tag = allocateDeliveryTag(session);
+        } catch (RuntimeException failure) {
+            consumer.queue.ready.addFirst(message);
+            throw failure;
+        }
+        final PendingNoAck pendingNoAck;
         if (!consumer.noAck) {
-            try {
-                recordDeliveryAttempt(consumer.queue, message);
-            } catch (RuntimeException failure) {
-                consumer.queue.ready.addFirst(message);
-                throw failure;
-            }
-            long tag = allocateDeliveryTag(session);
             session.unacked.put(tag, new Unacked(tag, consumer, consumer.queue, message));
             consumer.outstanding++;
             session.globalOutstanding++;
-            session.sink.send(new BasicDeliver(session.channel, consumer.tag, tag, message.redelivered,
-                    message.exchange, message.routingKey));
-            session.sink.sendContent(message.header, message.body);
+            pendingNoAck = null;
+        } else {
+            pendingNoAck = new PendingNoAck(tag, consumer.queue, message);
+            session.pendingNoAcks.put(tag, pendingNoAck);
+        }
+        WriteFence methodWrite;
+        WriteFence contentWrite;
+        try {
+            methodWrite = session.sink.sendTracked(new BasicDeliver(session.channel, consumer.tag, tag,
+                    message.redelivered, message.exchange, message.routingKey));
+            contentWrite = session.sink.sendContentTracked(message.header, message.body);
+        } catch (RuntimeException failure) {
+            failSession(session, failure);
+            return false;
+        }
+        observeWrites(methodWrite, contentWrite,
+                () -> {
+                    if (pendingNoAck != null) {
+                        completeNoAckDelivery(session, pendingNoAck);
+                    }
+                },
+                failure -> failSession(session, failure));
+        return true;
+    }
+
+    private static void observeWrites(WriteFence methodWrite, WriteFence contentWrite,
+                                      Runnable success, java.util.function.Consumer<Throwable> failure) {
+        AtomicInteger remaining = new AtomicInteger(2);
+        AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        Runnable completeOne = () -> {
+            if (remaining.decrementAndGet() == 0) {
+                Throwable error = firstFailure.get();
+                if (error == null) {
+                    success.run();
+                } else {
+                    failure.accept(error);
+                }
+            }
+        };
+        java.util.function.Consumer<Throwable> failedPart = error -> {
+            firstFailure.compareAndSet(null, error);
+            completeOne.run();
+        };
+        methodWrite.onComplete(completeOne, failedPart);
+        contentWrite.onComplete(completeOne, failedPart);
+    }
+
+    private synchronized void completeNoAckDelivery(ChannelSession session, PendingNoAck pending) {
+        if (session.pendingNoAcks.remove(pending.tag, pending)
+                && !session.released && !session.closing
+                && !pending.queue.deleted && queues.get(pending.queue.name) == pending.queue) {
+            acknowledgeImmediately(pending.queue, pending.message);
+        }
+    }
+
+    private synchronized void failSession(ChannelSession session, Throwable failure) {
+        if (session.released) {
             return;
         }
-        long tag = allocateDeliveryTag(session);
-        session.sink.send(new BasicDeliver(session.channel, consumer.tag, tag, message.redelivered,
-                message.exchange, message.routingKey));
-        session.sink.sendContent(message.header, message.body);
-        acknowledgeImmediately(consumer.queue, message);
+        session.closing = true;
+        Set<QueueState> affected = new LinkedHashSet<>();
+        for (Consumer consumer : session.consumers.values()) {
+            affected.add(consumer.queue);
+        }
+        for (Unacked delivery : session.unacked.values()) {
+            affected.add(delivery.queue);
+        }
+        for (PendingNoAck delivery : session.pendingNoAcks.values()) {
+            affected.add(delivery.queue);
+        }
+        releaseChannel(session, false);
+        try {
+            session.sink.fail(failure);
+        } catch (RuntimeException nested) {
+            LOG.warn("failed to signal transport shutdown after delivery failure", nested);
+        }
+        if (!pumping) {
+            pumpAffected(affected);
+        }
     }
 
     private static void recordDeliveryAttempt(QueueState queue, Message message) {
@@ -1130,6 +1321,19 @@ final class AmqpBroker {
     private void requeueUnacked(ChannelSession session, Set<QueueState> affected) {
         requeue(new ArrayList<>(session.unacked.values()), affected);
         session.unacked.clear();
+    }
+
+    private void requeuePendingNoAcks(ChannelSession session, Set<QueueState> affected) {
+        List<PendingNoAck> pending = new ArrayList<>(session.pendingNoAcks.values());
+        for (int index = pending.size() - 1; index >= 0; index--) {
+            PendingNoAck delivery = pending.get(index);
+            QueueState queue = delivery.queue;
+            if (!queue.deleted && queues.get(queue.name) == queue) {
+                queue.ready.addFirst(delivery.message.redelivered());
+                affected.add(queue);
+            }
+        }
+        session.pendingNoAcks.clear();
     }
 
     private void detachConsumer(ChannelSession session, Consumer consumer) {

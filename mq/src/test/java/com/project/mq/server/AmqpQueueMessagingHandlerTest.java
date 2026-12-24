@@ -713,6 +713,31 @@ class AmqpQueueMessagingHandlerTest {
     }
 
     @Test
+    void otherConnectionPublishingToAnExclusiveQueueIsRefusedBeforeEnqueue() {
+        AmqpServerProperties properties = defaultProperties();
+        AmqpBroker broker = new AmqpBroker(properties);
+        EmbeddedChannel owner = openConnection(properties, broker, properties.getFrameMax());
+        EmbeddedChannel other = openConnection(properties, broker, properties.getFrameMax());
+        try {
+            send(owner, new QueueDeclare(1, 0, "private.publish", false, false, true, false, false, Map.of()));
+            assertEquals("private.publish", expect(owner, QueueDeclareOk.class).queue());
+            publish(owner, "private.publish", "owner-message", basicHeader(13, new byte[]{0, 0}));
+
+            publish(other, "private.publish", "intruder-message", basicHeader(16, new byte[]{0, 0}));
+            expectChannelClose(other, 405, "RESOURCE-LOCKED", 1, AmqpMethod.BASIC_PUBLISH);
+            acceptChannelClose(other, 1);
+
+            send(owner, new QueueDeclare(1, 0, "private.publish", true, false, true, false, false, Map.of()));
+            QueueDeclareOk declaration = expect(owner, QueueDeclareOk.class);
+            assertEquals(1, declaration.messageCount(),
+                    "the refused cross-connection publish must not append or enter ready");
+        } finally {
+            owner.finishAndReleaseAll();
+            other.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     void autoDeleteQueuesNeedAConsumerAndAreRemovedAfterTheLastOneLeaves() {
         EmbeddedChannel channel = openConnection();
         try {

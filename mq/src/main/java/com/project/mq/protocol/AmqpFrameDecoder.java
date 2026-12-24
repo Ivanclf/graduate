@@ -23,8 +23,8 @@ import java.util.Optional;
  */
 public final class AmqpFrameDecoder extends ByteToMessageDecoder {
 
-    private final int maxFrameSize;
-    private final long maxPayloadSize;
+    private volatile int maxFrameSize;
+    private volatile long maxPayloadSize;
 
     public AmqpFrameDecoder() {
         this(AmqpConstants.DEFAULT_FRAME_MAX);
@@ -43,6 +43,20 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
         return maxFrameSize;
     }
 
+    /**
+     * Applies a valid lower negotiated frame-max immediately. The decoder also observes
+     * connection.tune-ok as it is decoded so frames following it in the same network read
+     * cannot use the larger pre-negotiation buffer limit.
+     */
+    public void setMaxFrameSize(int maxFrameSize) {
+        if (maxFrameSize < AmqpConstants.FRAME_OVERHEAD) {
+            throw new IllegalArgumentException("maxFrameSize must be at least "
+                    + AmqpConstants.FRAME_OVERHEAD + ", got " + maxFrameSize);
+        }
+        this.maxFrameSize = maxFrameSize;
+        this.maxPayloadSize = (long) maxFrameSize - AmqpConstants.FRAME_OVERHEAD;
+    }
+
     @Override
     protected void decode(ChannelHandlerContext context, ByteBuf in, List<Object> out) {
         if (in.readableBytes() < AmqpConstants.FRAME_HEADER_SIZE) {
@@ -59,9 +73,10 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
 
         int channel = in.getUnsignedShort(start + 1);
         long payloadSize = in.getUnsignedInt(start + 3);
-        if (payloadSize > maxPayloadSize) {
+        long effectiveMaxPayload = maxPayloadSize;
+        if (payloadSize > effectiveMaxPayload) {
             throw FrameProtocolException.frameError("Frame payload size " + payloadSize
-                    + " exceeds max payload " + maxPayloadSize + " for frame-max " + maxFrameSize);
+                    + " exceeds max payload " + effectiveMaxPayload + " for frame-max " + maxFrameSize);
         }
         if (type.get() == AmqpFrameType.HEARTBEAT && (channel != 0 || payloadSize != 0)) {
             throw FrameProtocolException.frameError("Heartbeat frame must use channel 0 and "
@@ -85,6 +100,33 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
         byte[] payload = new byte[(int) payloadSize];
         in.getBytes(payloadStart, payload);
         in.readerIndex(start + (int) wireLength);
-        out.add(new AmqpFrame(type.get(), channel, payload));
+        AmqpFrame decoded = new AmqpFrame(type.get(), channel, payload);
+        out.add(decoded);
+        observeTuneOk(decoded);
+    }
+
+    /**
+     * A tune-ok frame can be followed in the same read by frames that must already obey
+     * the newly selected smaller limit. This hook mirrors the connection handler's valid
+     * negotiation without allowing the decoder to raise or invalidly lower its limit.
+     */
+    private void observeTuneOk(AmqpFrame frame) {
+        if (frame.type() != AmqpFrameType.METHOD || frame.channel() != 0) {
+            return;
+        }
+        byte[] payload = frame.payload();
+        if (payload.length < 12
+                || (((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF)) != AmqpMethod.CONNECTION_TUNE_OK.classId()
+                || (((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF)) != AmqpMethod.CONNECTION_TUNE_OK.methodId()) {
+            return;
+        }
+        long negotiated = ((long) (payload[6] & 0xFF) << 24)
+                | ((long) (payload[7] & 0xFF) << 16)
+                | ((long) (payload[8] & 0xFF) << 8)
+                | (payload[9] & 0xFF);
+        int current = maxFrameSize;
+        if (negotiated >= AmqpConstants.FRAME_MIN_SIZE && negotiated <= current) {
+            setMaxFrameSize((int) negotiated);
+        }
     }
 }

@@ -256,6 +256,25 @@ class AmqpFrameCodecTest {
     }
 
     @Test
+    void decoderCanApplyTheNegotiatedLimitImmediatelyAfterTuneOkInTheSameRead() {
+        AmqpFrameDecoder decoder = new AmqpFrameDecoder(DEFAULT_FRAME_MAX);
+        decoder.setMaxFrameSize(8192);
+        assertEquals(8192, decoder.maxFrameSize());
+        assertThrows(IllegalArgumentException.class, () -> decoder.setMaxFrameSize(FRAME_OVERHEAD - 1));
+
+        AmqpFrame tuneOk = AmqpCommandCodec.encode(new AmqpCommand.ConnectionTuneOk(2047, 8192, 0));
+        byte[] wire = new byte[encode(tuneOk, DEFAULT_FRAME_MAX).length + 7];
+        byte[] tuneWire = encode(tuneOk, DEFAULT_FRAME_MAX);
+        System.arraycopy(tuneWire, 0, wire, 0, tuneWire.length);
+        byte[] oversizedHeader = new byte[]{0x02, 0x00, 0x01, 0x00, 0x00, 0x20, 0x08};
+        System.arraycopy(oversizedHeader, 0, wire, tuneWire.length, oversizedHeader.length);
+
+        FrameProtocolException error = decodeError(wire, DEFAULT_FRAME_MAX);
+        assertFrameError(error);
+        assertTrue(error.replyText().contains("8200"), error.replyText());
+    }
+
+    @Test
     void framesConcatenatedInOneReadAreAllEmittedInOrder() {
         List<AmqpFrame> expected = sampleFrames();
         byte[] wire = concatenate(expected.stream()
