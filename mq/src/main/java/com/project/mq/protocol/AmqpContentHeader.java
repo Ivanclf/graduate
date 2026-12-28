@@ -14,11 +14,14 @@ public final class AmqpContentHeader {
     private final byte[] rawPayload;
     private final long bodySize;
     private final int deliveryMode;
+    private final boolean deliveryModePresent;
 
-    private AmqpContentHeader(byte[] rawPayload, long bodySize, int deliveryMode) {
+    private AmqpContentHeader(byte[] rawPayload, long bodySize, int deliveryMode,
+                              boolean deliveryModePresent) {
         this.rawPayload = rawPayload;
         this.bodySize = bodySize;
         this.deliveryMode = deliveryMode;
+        this.deliveryModePresent = deliveryModePresent;
     }
 
     public static AmqpContentHeader decode(AmqpFrame frame) {
@@ -29,10 +32,14 @@ public final class AmqpContentHeader {
         if (frame.channel() == 0) {
             throw FrameProtocolException.frameError("Content HEADER must use a nonzero channel");
         }
-        return parse(frame.payload());
+        return parse(frame.payloadView(), false);
     }
 
     public static AmqpContentHeader parse(byte[] payload) {
+        return parse(payload, true);
+    }
+
+    private static AmqpContentHeader parse(byte[] payload, boolean copy) {
         Objects.requireNonNull(payload, "payload");
         if (payload.length < 14) {
             throw FrameProtocolException.frameError("Content HEADER payload is too short: "
@@ -62,7 +69,8 @@ public final class AmqpContentHeader {
                             + Integer.toHexString(propertyFlags));
         }
         int deliveryMode = validateProperties(payload, propertyFlags, 14);
-        return new AmqpContentHeader(payload.clone(), bodySize, deliveryMode);
+        return new AmqpContentHeader(copy ? payload.clone() : payload, bodySize,
+                deliveryMode < 0 ? 0 : deliveryMode, deliveryMode >= 0);
     }
 
     public long bodySize() {
@@ -87,6 +95,16 @@ public final class AmqpContentHeader {
         return deliveryMode;
     }
 
+    /**
+     * True when the optional delivery-mode property is present on the wire. An absent
+     * property and an explicit zero octet both decode to {@link #deliveryMode()} zero, but
+     * only the former is valid AMQP; inbound validation uses this flag to reject 0 and
+     * undefined values while replay of historical logs stays tolerant.
+     */
+    public boolean hasDeliveryMode() {
+        return deliveryModePresent;
+    }
+
     public boolean isPersistent() {
         return deliveryMode == 2;
     }
@@ -103,7 +121,7 @@ public final class AmqpContentHeader {
         if ((flags & 0x2000) != 0) {
             position = skipTable(payload, "headers", position);
         }
-        int deliveryMode = 0;
+        int deliveryMode = -1;
         if ((flags & 0x1000) != 0) {
             requirePropertyBytes(payload, position, 1, "delivery-mode");
             deliveryMode = payload[position] & 0xFF;
@@ -191,7 +209,7 @@ public final class AmqpContentHeader {
             // AMQP booleans are one octet: zero is false and any nonzero value is true.
             case 't' -> requireFieldBytes(payload, position, end, 1, name, "boolean");
             case 'b', 'B' -> requireFieldBytes(payload, position, end, 1, name, "octet value");
-            case 's', 'u' -> requireFieldBytes(payload, position, end, 2, name, "short value");
+            case 's', 'u', 'U' -> requireFieldBytes(payload, position, end, 2, name, "short value");
             case 'I', 'i', 'f' -> requireFieldBytes(payload, position, end, 4, name, "32-bit value");
             case 'l', 'L', 'd', 'T' -> requireFieldBytes(payload, position, end, 8, name, "64-bit value");
             case 'D' -> requireFieldBytes(payload, position, end, 5, name, "decimal value");

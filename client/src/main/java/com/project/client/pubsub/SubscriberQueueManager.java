@@ -24,12 +24,15 @@ import java.util.regex.Pattern;
  * subscriber queue; that queue is the unit of point-to-point delivery.</p>
  *
  * <p>Each manager generates a random instance identifier and includes it in every queue
- * name: {@code mq.t04.<namespace>.<instanceId>.<subscriberId>}. The namespace is a
- * human-readable label and may be reused by another manager; the instance identifier makes
- * each manager's queues distinct, so a new or concurrent manager cannot adopt or delete an
- * earlier manager's queues and messages. Namespace and subscriber identifiers are restricted
- * to 1-64 ASCII letters, digits, {@code _} or {@code -}; the longest composed name is 169
- * bytes, below the AMQP shortstr limit.</p>
+ * name: {@code mq.t04.<namespace>.<instanceId>.<subscriberId>.<generation>}. The namespace
+ * is a human-readable label and may be reused by another manager; the instance identifier
+ * makes each manager's queues distinct, so a new or concurrent manager cannot adopt or
+ * delete an earlier manager's queues and messages. A fresh queue-name generation is also
+ * allocated whenever a subscriber identifier is registered again, so a publisher holding a
+ * snapshot of the previous registration keeps targeting the retired queue instead of
+ * silently publishing into the new registration. Namespace and subscriber identifiers are
+ * restricted to 1-64 ASCII letters, digits, {@code _} or {@code -}; the longest composed
+ * name is below the AMQP shortstr limit.</p>
  *
  * <p>Queues are intentionally non-exclusive and not auto-delete because separate consumer
  * connections may share a subscriber's queue. A manager that terminates without calling
@@ -62,6 +65,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
     private final Map<String, LockRef> subscriberLocks = new HashMap<>();
     private final ReentrantLock closeLock = new ReentrantLock();
     private boolean closed;
+    private long generationSequence;
 
     /**
      * Create an empty topology. No queue is declared until {@link #register(String)}.
@@ -105,10 +109,17 @@ public final class SubscriberQueueManager implements AutoCloseable {
                     throw new IllegalStateException(
                             "subscriber '" + subscriberId + "' is already registered");
                 }
-                queueName = QUEUE_PREFIX + namespace + "." + instanceId + "." + subscriberId;
                 subscriber = pendingDeclarations.get(subscriberId);
                 if (subscriber == null) {
+                    // A new registration always gets a fresh generation suffix. Only a
+                    // retry of the same unconfirmed declaration reuses its queue name;
+                    // pending declarations are never part of a publisher snapshot.
+                    long generation = ++generationSequence;
+                    queueName = QUEUE_PREFIX + namespace + "." + instanceId + "." + subscriberId
+                            + "." + Long.toString(generation, 36);
                     subscriber = new SubscriberQueue(subscriberId, queueName);
+                } else {
+                    queueName = subscriber.queueName();
                 }
                 pendingDeclarations.put(subscriberId, subscriber);
             }

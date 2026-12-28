@@ -1,6 +1,8 @@
 package com.project.mq.protocol;
 
 import java.util.Optional;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * The 66 class-id/method-id pairs declared by the bundled
@@ -87,6 +89,13 @@ public enum AmqpMethod {
     private final int classId;
     private final int methodId;
     private final String amqpName;
+    private static final Map<Integer, AmqpMethod> BY_ID = new HashMap<>();
+
+    static {
+        for (AmqpMethod method : values()) {
+            BY_ID.put((method.classId << 16) | method.methodId, method);
+        }
+    }
 
     AmqpMethod(int classId, int methodId, String amqpName) {
         this.classId = classId;
@@ -107,11 +116,6 @@ public enum AmqpMethod {
     }
 
     public static Optional<AmqpMethod> findById(int classId, int methodId) {
-        for (AmqpMethod method : values()) {
-            if (method.classId == classId && method.methodId == methodId) {
-                return Optional.of(method);
-            }
-        }
-        return Optional.empty();
+        return Optional.ofNullable(BY_ID.get((classId << 16) | (methodId & 0xFFFF)));
     }
 }

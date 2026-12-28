@@ -1,5 +1,7 @@
 package com.project.mq.storage;
 
+import com.project.mq.protocol.AmqpFrame;
+
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -69,21 +71,98 @@ public final class QueueLog implements AutoCloseable {
     private final Path directory;
     private final LogConfig config;
     private final CheckpointObserver checkpointObserver;
+    private final CleanupDeleter cleanupDeleter;
+    private final AppendWriteHook appendWriteHook;
     private final FileChannel lockChannel;
     private final List<Segment> segments = new ArrayList<>();
-    private final AckRanges acknowledged = new AckRanges();
+    private int deltasRemaining;
+    private AckRanges acknowledged = new AckRanges();
     private final AckRanges deliveryAttempts = new AckRanges();
-    private final List<Segment> obsoleteSegments = new ArrayList<>();
+    private final java.util.Deque<Segment> obsoleteSegments = new java.util.ArrayDeque<>();
+    private final java.util.Set<Segment> dirty = new java.util.LinkedHashSet<>();
+    private Segment reading;
+    private FileChannel reader;
+    private long cursorSequence;
+    private long cursorPosition;
+    private ParsedBatch cached;
+    /** Wire bytes of the decoded batch held in {@link #cached}; maintained for O(1) samples. */
+    private volatile long cachedBytes;
+    private long cachedFirst;
+    private long validationOpens;
+    private long validationDecodes;
+
+    public long validationOpens() { return validationOpens; }
+    public long validationDecodes() { return validationDecodes; }
+
+    private long readOpens;
+    private long readDecodes;
+
+    public synchronized long readOpens() { return readOpens; }
+    public synchronized long readDecodes() { return readDecodes; }
+
+    /**
+     * Decoded frame bytes retained by the sequential read cache, including returned items.
+     * The value is maintained when the cache entry is installed or cleared so pressure
+     * sampling does not have to walk every frame and can run without taking this monitor.
+     */
+    public long readCacheBytes() {
+        return cachedBytes;
+    }
+
+    /** Release the sequential cursor, including any unread portion of a decoded batch. */
+    public synchronized void releaseReadCursor() throws IOException {
+        closeReader();
+    }
+
+    private void closeReader() throws IOException {
+        cached = null;
+        cachedBytes = 0;
+        reading = null;
+        if (reader != null) {
+            reader.close();
+            reader = null;
+        }
+    }
     private final RecoveryReport recoveryReport;
+    private static final java.util.concurrent.ConcurrentHashMap<Path, QueueLog> LOCK_OWNERS =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private FileLock writerLock;
+    private Object lockFileKey;
+    private java.nio.file.attribute.FileTime lockCreationTime;
     private IOException poisoningFailure;
     private Segment active;
     private long nextSequence;
     /** Exclusive low watermark: all seq below it are acknowledged and their segments reclaimed. */
     private long reclaimedThrough;
     private boolean checkpointDirty;
+    private boolean directoryEntryDirty;
     private boolean closed;
     private long forceInvocations;
+    private long checkpointWrites;
+    private long checkpointBytes;
+    private long appendedBytes;
+
+    /** Successful log and index writes since open, including reclaimed segments. */
+    public synchronized long appendedBytes() { return appendedBytes; }
+
+    /** Successful ack and delivery snapshots, excluding directory syncs. */
+    public synchronized long checkpointWrites() { return checkpointWrites; }
+    public synchronized long checkpointBytes() { return checkpointBytes; }
+    private LogStore.Usage usage;
+
+    synchronized void attachUsage(LogStore.Usage usage) {
+        this.usage = usage;
+    }
+
+    private void repairUsage(Throwable failure) {
+        if (usage == null) return;
+        try {
+            usage.scan(directory, true);
+        } catch (IOException | RuntimeException scanFailure) {
+            usage.failed();
+            failure.addSuppressed(scanFailure);
+        }
+    }
 
     public QueueLog(Path directory, LogConfig config) throws IOException {
         this(directory, config, CheckpointObserver.NONE);
@@ -91,19 +170,57 @@ public final class QueueLog implements AutoCloseable {
 
     /** Package-private checkpoint-interruption seam used by deterministic recovery tests. */
     QueueLog(Path directory, LogConfig config, CheckpointObserver checkpointObserver) throws IOException {
+        this(directory, config, checkpointObserver, Files::deleteIfExists, NO_WRITE_HOOK);
+    }
+
+    /** Package-private failure seams used by deterministic rollback tests. */
+    QueueLog(Path directory, LogConfig config, CheckpointObserver checkpointObserver,
+             CleanupDeleter cleanupDeleter, AppendWriteHook appendWriteHook) throws IOException {
         this.directory = Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
         this.config = Objects.requireNonNull(config, "config");
         this.checkpointObserver = Objects.requireNonNull(checkpointObserver, "checkpointObserver");
+        this.cleanupDeleter = Objects.requireNonNull(cleanupDeleter, "cleanupDeleter");
+        this.appendWriteHook = Objects.requireNonNull(appendWriteHook, "appendWriteHook");
         Files.createDirectories(this.directory);
-        this.lockChannel = FileChannel.open(this.directory.resolve(LOCK_FILE_NAME),
+        Path lockPath = this.directory.resolve(LOCK_FILE_NAME);
+        Object keyBeforeOpen = null;
+        java.nio.file.attribute.FileTime creationBeforeOpen = null;
+        try {
+            java.nio.file.attribute.BasicFileAttributes before = Files.readAttributes(lockPath,
+                    java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            keyBeforeOpen = before.fileKey();
+            creationBeforeOpen = before.creationTime();
+        } catch (java.nio.file.NoSuchFileException newLock) {
+            // The open below creates the lock inode.
+        }
+        this.lockChannel = StorageFiles.open(lockPath,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         boolean constructed = false;
         try {
-            this.writerLock = tryAcquireWriterLock();
+            synchronized (LOCK_OWNERS) {
+                this.writerLock = tryAcquireWriterLock();
+                LOCK_OWNERS.put(lockPath, this);
+                java.nio.file.attribute.BasicFileAttributes lockAttributes = Files.readAttributes(lockPath,
+                        java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                Object keyAfterOpen = lockAttributes.fileKey();
+                if (keyBeforeOpen != null && !keyBeforeOpen.equals(keyAfterOpen)) {
+                    throw new IOException("queue lock file was replaced during open: " + lockPath);
+                }
+                if (creationBeforeOpen != null
+                        && !creationBeforeOpen.equals(lockAttributes.creationTime())) {
+                    throw new IOException("queue lock file was replaced during open: " + lockPath);
+                }
+                this.lockFileKey = keyAfterOpen;
+                this.lockCreationTime = lockAttributes.creationTime();
+                if (!ownsCurrentLockFile(lockPath, keyAfterOpen, this.lockCreationTime)) {
+                    throw new IOException("queue lock file was replaced during open: " + lockPath);
+                }
+            }
             if (LogStore.hasDeletionMarker(this.directory)) {
                 throw new PendingDeletionException(this.directory);
             }
-            AckCheckpoint checkpoint = AckCheckpointFile.read(this.directory).orElse(null);
+            AckCheckpointFile.Decoded recoveredCheckpoint = AckCheckpointFile.read(this.directory).orElse(null);
+            AckCheckpoint checkpoint = recoveredCheckpoint == null ? null : recoveredCheckpoint.checkpoint();
             if (checkpoint != null) {
                 this.reclaimedThrough = checkpoint.reclaimedThrough();
                 this.acknowledged.addAll(checkpoint.acknowledgedRanges());
@@ -115,12 +232,30 @@ public final class QueueLog implements AutoCloseable {
             this.nextSequence = recovery.nextSequence();
             this.recoveryReport = recovery.report();
             this.active = recovery.active();
+            if (!recovery.segments().isEmpty()) {
+                // A recovered segment's directory entry may never have been fsynced by the
+                // previous process. Force the queue directory before a checkpoint can
+                // publish a reference to that segment.
+                this.directoryEntryDirty = true;
+            }
+            // Never append a delta behind bytes that recovery did not validate, behind a
+            // legacy v1 snapshot, or after truncating a log tail. A clean v2 journal was
+            // fully validated, so its next acknowledgement can keep appending 20-byte
+            // deltas instead of paying for a complete snapshot + directory sync on reopen.
+            boolean reusableJournal = recoveredCheckpoint != null && checkpoint != null
+                    && recoveredCheckpoint.journaled() && !recoveredCheckpoint.discardedTail()
+                    && recovery.report().discardedTailBytes() == 0
+                    && recovery.nextSequence() >= checkpoint.nextSequence();
+            this.deltasRemaining = reusableJournal
+                    ? Math.max(0, recoveredCheckpoint.deltaBudget()
+                            - recoveredCheckpoint.deltasUsed())
+                    : 0;
             if (deliveryCheckpoint != null) {
                 this.deliveryAttempts.addAll(deliveryCheckpoint.deliveryAttempts());
                 this.deliveryAttempts.removeBelow(reclaimedThrough);
             }
             if (this.active != null) {
-                this.active.appendChannel = FileChannel.open(this.active.dataPath,
+                this.active.appendChannel = StorageFiles.open(this.active.dataPath,
                         StandardOpenOption.READ, StandardOpenOption.WRITE);
             }
             constructed = true;
@@ -157,14 +292,18 @@ public final class QueueLog implements AutoCloseable {
         completePendingAckWork();
         byte[] batch = encodeBatch(contents);
         long firstSequence = nextSequence;
+        long nextSequenceAfterAppend = Math.addExact(nextSequence, contents.size());
 
         boolean created = false;
         Segment target = active;
-        if (target == null || (target.size > 0
-                && batch.length > config.maxSegmentBytes() - target.size)) {
+        boolean needsNewSegment = target == null || (target.size > 0
+                && batch.length > config.maxSegmentBytes() - target.size);
+        long nextMessageCount = needsNewSegment ? contents.size()
+                : Math.addExact(target.messageCount, contents.size());
+        if (needsNewSegment) {
             closeAppendChannel();
             target = new Segment(firstSequence, dataPath(firstSequence), indexPath(firstSequence));
-            target.appendChannel = FileChannel.open(target.dataPath,
+            target.appendChannel = StorageFiles.open(target.dataPath,
                     StandardOpenOption.CREATE_NEW, StandardOpenOption.READ, StandardOpenOption.WRITE);
             created = true;
         }
@@ -174,7 +313,9 @@ public final class QueueLog implements AutoCloseable {
                 || start - target.indexes.get(target.indexes.size() - 1).position >= config.indexIntervalBytes();
         IndexEntry newEntry = addIndex ? new IndexEntry(firstSequence, start) : null;
         long oldIndexSize = -1;
+        if (usage != null) usage.begin();
         try {
+            appendWriteHook.beforeWrite(target.dataPath, created, start);
             writeFullyAt(appendChannel(target), batch, start);
             if (newEntry != null) {
                 try {
@@ -185,7 +326,7 @@ public final class QueueLog implements AutoCloseable {
                         if (oldIndexSize < 0) {
                             Files.deleteIfExists(target.indexPath);
                         } else if (Files.exists(target.indexPath)) {
-                            try (FileChannel index = FileChannel.open(target.indexPath, StandardOpenOption.WRITE)) {
+                            try (FileChannel index = StorageFiles.open(target.indexPath, StandardOpenOption.WRITE)) {
                                 index.truncate(oldIndexSize);
                             }
                         }
@@ -196,7 +337,7 @@ public final class QueueLog implements AutoCloseable {
                 }
             }
             target.size = start + batch.length;
-            target.messageCount = Math.addExact(target.messageCount, contents.size());
+            target.messageCount = nextMessageCount;
             if (newEntry != null) {
                 target.indexes.add(newEntry);
             }
@@ -204,11 +345,18 @@ public final class QueueLog implements AutoCloseable {
                 segments.add(target);
                 active = target;
             }
-            nextSequence = Math.addExact(nextSequence, contents.size());
-            target.unforced = true;
+            nextSequence = nextSequenceAfterAppend;
+            if (created) {
+                directoryEntryDirty = true;
+            }
+            dirty.add(target);
+            long written = batch.length + (addIndex ? INDEX_ENTRY_BYTES : 0L);
+            appendedBytes += written;
+            if (usage != null) usage.end(written);
             return firstSequence;
         } catch (IOException | RuntimeException failure) {
             boolean rollbackFailed = false;
+            boolean cleanupFailed = false;
             try {
                 truncateAfterFailedAppend(target, start);
             } catch (IOException rollbackFailure) {
@@ -227,13 +375,21 @@ public final class QueueLog implements AutoCloseable {
                 }
                 target.appendChannel = null;
                 try {
-                    Files.deleteIfExists(target.dataPath);
-                    Files.deleteIfExists(target.indexPath);
-                } catch (IOException deleteFailure) {
+                    cleanupDeleter.deleteIfExists(target.dataPath);
+                } catch (IOException | RuntimeException deleteFailure) {
+                    cleanupFailed = true;
+                    failure.addSuppressed(deleteFailure);
+                }
+                try {
+                    cleanupDeleter.deleteIfExists(target.indexPath);
+                } catch (IOException | RuntimeException deleteFailure) {
+                    cleanupFailed = true;
                     failure.addSuppressed(deleteFailure);
                 }
             }
-            if (rollbackFailed) {
+            if (usage != null) usage.end(0);
+            repairUsage(failure);
+            if (rollbackFailed || cleanupFailed) {
                 markPoisoned(failure);
             }
             throw failure;
@@ -251,32 +407,50 @@ public final class QueueLog implements AutoCloseable {
             return Optional.empty();
         }
         Segment segment = segmentFor(sequence);
-        IndexEntry start = segment.indexes.get(0);
-        for (IndexEntry entry : segment.indexes) {
-            if (entry.sequence > sequence) {
-                break;
+        if (reading != segment || reader == null || !reader.isOpen()) {
+            closeReader();
+            reader = StorageFiles.open(segment.dataPath, StandardOpenOption.READ);
+            readOpens++;
+            reading = segment;
+            cursorSequence = segment.baseSequence;
+            cursorPosition = 0;
+        }
+        if (cached != null && sequence >= cachedFirst && sequence < cursorSequence) {
+            MessageContent item = cached.messages().get((int) (sequence - cachedFirst));
+            if (sequence + 1 == cursorSequence) {
+                cached = null;
+                cachedBytes = 0;
             }
-            start = entry;
+            return Optional.of(new StoredMessage(sequence, item));
         }
-        if (start.sequence > sequence) {
-            throw new IOException("index has no starting point for seq " + sequence);
+        int low = 0;
+        int high = segment.indexes.size();
+        while (low + 1 < high) {
+            int mid = (low + high) >>> 1;
+            if (segment.indexes.get(mid).sequence <= sequence) low = mid;
+            else high = mid;
         }
-
-        long batchFirst = start.sequence;
-        long position = start.position;
-        try (FileChannel channel = FileChannel.open(segment.dataPath, StandardOpenOption.READ)) {
-            while (position < segment.size) {
-                ParsedBatch parsed = readBatch(channel, position, segment.size);
-                long batchEnd = Math.addExact(batchFirst, parsed.messages().size());
-                if (sequence < batchEnd) {
-                    int inBatch = (int) (sequence - batchFirst);
-                    if (inBatch < 0) {
-                        break;
+        IndexEntry start = segment.indexes.get(low);
+        if (sequence < cursorSequence || start.sequence > cursorSequence) {
+            cursorSequence = start.sequence;
+            cursorPosition = start.position;
+        }
+        cached = null;
+        cachedBytes = 0;
+        try {
+            while (cursorPosition < segment.size) {
+                ParsedBatch parsed = readBatch(reader, cursorPosition, segment.size);
+                readDecodes++;
+                cachedFirst = cursorSequence;
+                cursorSequence = Math.addExact(cursorSequence, parsed.messages().size());
+                cursorPosition += BATCH_HEADER_BYTES + parsed.payloadLength();
+                if (sequence < cursorSequence) {
+                    if (sequence + 1 < cursorSequence) {
+                        cached = parsed;
+                        cachedBytes = decodedBytes(parsed);
                     }
-                    return Optional.of(new StoredMessage(sequence, parsed.messages().get(inBatch)));
+                    return Optional.of(new StoredMessage(sequence, parsed.messages().get((int) (sequence - cachedFirst))));
                 }
-                batchFirst = batchEnd;
-                position += BATCH_HEADER_BYTES + parsed.payloadLength();
             }
         } catch (InvalidBatchException invalid) {
             throw new CorruptedLogException("cannot read seq " + sequence + " from segment "
@@ -338,10 +512,8 @@ public final class QueueLog implements AutoCloseable {
     public synchronized void forceData() throws IOException {
         ensureOpen();
         ensureNotPoisoned();
-        for (Segment segment : segments) {
-            if (!segment.unforced) {
-                continue;
-            }
+        for (Iterator<Segment> it = dirty.iterator(); it.hasNext();) {
+            Segment segment = it.next();
             if (segment == active && segment.appendChannel != null) {
                 FileChannel channel = segment.appendChannel;
                 try {
@@ -357,12 +529,12 @@ public final class QueueLog implements AutoCloseable {
                     throw failure;
                 }
             } else {
-                try (FileChannel channel = FileChannel.open(segment.dataPath, StandardOpenOption.WRITE)) {
+                try (FileChannel channel = StorageFiles.open(segment.dataPath, StandardOpenOption.WRITE)) {
                     forceInvocations++;
                     channel.force(true);
                 }
             }
-            segment.unforced = false;
+            it.remove();
         }
     }
 
@@ -376,7 +548,14 @@ public final class QueueLog implements AutoCloseable {
         ensureOpen();
         ensureNotPoisoned();
         forceData();
-        AckCheckpointFile.forceDirectory(directory);
+        forceDirectoryIfNeeded();
+    }
+
+    private void forceDirectoryIfNeeded() throws IOException {
+        if (directoryEntryDirty) {
+            AckCheckpointFile.forceDirectory(directory);
+            directoryEntryDirty = false;
+        }
     }
 
     /** Number of FileChannel.force(true) invocations made by {@link #forceData()} on this log. */
@@ -410,30 +589,36 @@ public final class QueueLog implements AutoCloseable {
      * acknowledged or reclaimed.
      */
     public synchronized void recordDeliveryAttempt(long sequence) throws IOException {
+        recordDeliveryAttempts(sequence);
+    }
+
+    /** Mark a caller-reserved delivery batch in one checkpoint before any send. */
+    public synchronized void recordDeliveryAttempts(long... sequences) throws IOException {
         ensureOpen();
         ensureNotPoisoned();
-        if (sequence < 0 || sequence >= nextSequence) {
-            throw new IllegalArgumentException("delivery attempt sequence " + sequence
-                    + " is outside [0, " + nextSequence + ")");
-        }
         completePendingAckWork();
-        if (sequence < reclaimedThrough) {
-            throw new IllegalArgumentException("delivery attempt sequence " + sequence
-                    + " has already been acknowledged and reclaimed");
+        for (long sequence : sequences) {
+            if (sequence < reclaimedThrough || sequence >= nextSequence || acknowledged.contains(sequence)) {
+                throw new IllegalArgumentException("delivery attempt outside live log: " + sequence);
+            }
         }
-        if (acknowledged.contains(sequence)) {
-            throw new IllegalArgumentException("delivery attempt sequence " + sequence
-                    + " is already acknowledged");
+        // Roll back precisely the newly inserted points on a failed atomic replace.
+        // A retry must never treat a merely attempted checkpoint as durable.
+        long[] added = new long[sequences.length];
+        int changed = 0;
+        try {
+            for (long sequence : sequences) {
+                if (deliveryAttempts.add(sequence)) added[changed++] = sequence;
+            }
+            if (changed == 0) return;
+            DeliveryCheckpoint snapshot = new DeliveryCheckpoint(nextSequence, deliveryAttempts.ranges());
+            forceDataAndDirectory();
+            checkpointBytes += DeliveryCheckpointFile.write(directory, snapshot);
+            checkpointWrites++;
+        } catch (IOException | RuntimeException failure) {
+            while (changed > 0) deliveryAttempts.remove(added[--changed]);
+            throw failure;
         }
-        if (deliveryAttempts.contains(sequence)) {
-            return;
-        }
-        AckRanges nextAttempts = deliveryAttempts.copy();
-        nextAttempts.add(sequence);
-        DeliveryCheckpoint snapshot = new DeliveryCheckpoint(nextSequence, nextAttempts.ranges());
-        forceDataAndDirectory();
-        DeliveryCheckpointFile.write(directory, snapshot);
-        deliveryAttempts.add(sequence);
     }
 
     /** True for a retained sequence whose manual-ack delivery was durably attempted before. */
@@ -469,6 +654,50 @@ public final class QueueLog implements AutoCloseable {
      * one checkpoint write. All sequences are validated before any in-memory state changes.
      */
     public synchronized void acknowledgeAll(long... sequences) throws IOException {
+        acknowledgeRanges(List.of(), sequences);
+    }
+
+    /** Retry a dirty checkpoint or unfinished segment removal without requiring new traffic. */
+    public synchronized void retryPendingAcknowledgements() throws IOException {
+        ensureOpen();
+        ensureNotPoisoned();
+        completePendingAckWork();
+    }
+
+    /** The new checkpoint is visible, but sync or segment cleanup failed. */
+    public static final class PurgeInstalledException extends IOException {
+        PurgeInstalledException(Throwable cause) {
+            super("purge checkpoint already installed", cause);
+        }
+    }
+
+    public synchronized void purgeRanges(List<AckRange> ranges) throws IOException {
+        ensureOpen();
+        ensureNotPoisoned();
+        completePendingAckWork();
+        AckRanges previous = acknowledged;
+        acknowledged = previous.copy();
+        boolean[] installed = {false};
+        try {
+            acknowledgeRanges(ranges, stage -> {
+                if (stage == CheckpointStage.AFTER_REPLACE) installed[0] = true;
+                checkpointObserver.at(stage);
+            }, new long[0]);
+        } catch (IOException | RuntimeException failure) {
+            if (installed[0]) throw new PurgeInstalledException(failure);
+            acknowledged = previous;
+            checkpointDirty = false;
+            throw failure;
+        }
+    }
+
+    /** One checkpoint for a purge, including cold ranges that have never entered memory. */
+    public synchronized void acknowledgeRanges(List<AckRange> ranges, long... sequences) throws IOException {
+        acknowledgeRanges(ranges, checkpointObserver, sequences);
+    }
+
+    private void acknowledgeRanges(List<AckRange> ranges, CheckpointObserver observer, long[] sequences)
+            throws IOException {
         ensureOpen();
         ensureNotPoisoned();
         Objects.requireNonNull(sequences, "sequences");
@@ -478,16 +707,36 @@ public final class QueueLog implements AutoCloseable {
                         + " is outside [0, " + nextSequence + ")");
             }
         }
+        for (AckRange range : ranges) {
+            if (range.endExclusive() > nextSequence) throw new IllegalArgumentException("unknown sequence");
+        }
         boolean changed = false;
+        for (AckRange range : ranges) {
+            if (range.endExclusive() > reclaimedThrough) {
+                changed |= acknowledged.addRange(Math.max(reclaimedThrough, range.startInclusive()), range.endExclusive());
+            }
+        }
         for (long sequence : sequences) {
             if (sequence >= reclaimedThrough) {
                 changed |= acknowledged.add(sequence);
             }
         }
+        if (changed && !checkpointDirty && sequences.length == 1 && ranges.isEmpty()
+                && deltasRemaining > 0 && nextReclaimBoundary() == reclaimedThrough) {
+            // A failed or partial append must be followed by a full atomic replacement.
+            checkpointDirty = true;
+            forceDataAndDirectory();
+            AckCheckpointFile.append(directory, nextSequence, sequences[0]);
+            checkpointBytes += AckCheckpointFile.DELTA_BYTES;
+            checkpointWrites++;
+            deltasRemaining--;
+            checkpointDirty = false;
+            return;
+        }
         if (changed) {
             checkpointDirty = true;
         }
-        completePendingAckWork();
+        completePendingAckWork(observer);
     }
 
     /**
@@ -517,6 +766,10 @@ public final class QueueLog implements AutoCloseable {
      * before its caller saw an error already includes the advanced low watermark.
      */
     private void completePendingAckWork() throws IOException {
+        completePendingAckWork(checkpointObserver);
+    }
+
+    private void completePendingAckWork(CheckpointObserver observer) throws IOException {
         if (checkpointDirty) {
             // The checkpoint records nextSequence, including the unacknowledged tail. Its
             // atomic replacement may not become durable ahead of data that is still only
@@ -525,13 +778,14 @@ public final class QueueLog implements AutoCloseable {
             // as forceData); POSIX also needs the directory entry sync performed below.
             // A poisoned log fails inside forceData and leaves the in-memory acks pending.
             forceData();
-            AckCheckpointFile.forceDirectory(directory);
+            forceDirectoryIfNeeded();
 
             long snapshotBase = nextReclaimBoundary();
-            AckRanges snapshotRanges = acknowledged.copy();
-            snapshotRanges.removeBelow(snapshotBase);
-            AckCheckpoint snapshot = new AckCheckpoint(nextSequence, snapshotBase, snapshotRanges.ranges());
-            AckCheckpointFile.write(directory, snapshot, checkpointObserver);
+            AckCheckpoint snapshot = new AckCheckpoint(nextSequence, snapshotBase,
+                    acknowledged.rangesFrom(snapshotBase));
+            checkpointBytes += AckCheckpointFile.write(directory, snapshot, observer);
+            deltasRemaining = AckCheckpointFile.deltaBudget(snapshot);
+            checkpointWrites++;
 
             // The atomic replacement returned normally, so the snapshot is now authoritative.
             checkpointDirty = false;
@@ -587,15 +841,19 @@ public final class QueueLog implements AutoCloseable {
         while (index < segments.size()) {
             Segment segment = segments.get(index);
             long end = Math.addExact(segment.baseSequence, segment.messageCount);
-            if (segment.baseSequence >= newBase) {
-                index++;
-                continue;
-            }
+            if (segment.baseSequence >= newBase) break;
             if (end > newBase) {
                 throw new IllegalStateException("cannot reclaim part of segment " + segment.baseSequence
                         + ": new low watermark is " + newBase);
             }
-            segments.remove(index);
+            index++;
+            if (reading == segment) {
+                try {
+                    closeReader();
+                } catch (IOException closeFailure) {
+                    failure = closeFailure;
+                }
+            }
             obsoleteSegments.add(segment);
             if (segment == active) {
                 active = null;
@@ -610,6 +868,7 @@ public final class QueueLog implements AutoCloseable {
                 }
             }
         }
+        segments.subList(0, index).clear();
         return failure;
     }
 
@@ -620,8 +879,17 @@ public final class QueueLog implements AutoCloseable {
             // Stop at the first failure. Deleting a later segment after an earlier one
             // was left behind would create a hole below the checkpoint low watermark
             // that recovery would have to treat as corruption.
-            Files.deleteIfExists(segment.indexPath);
-            Files.deleteIfExists(segment.dataPath);
+            if (usage != null) usage.begin();
+            try {
+                Files.deleteIfExists(segment.indexPath);
+                Files.deleteIfExists(segment.dataPath);
+                if (usage != null) usage.end(-retainedBytes(segment));
+            } catch (IOException | RuntimeException failure) {
+                if (usage != null) usage.end(0);
+                if (Files.notExists(segment.indexPath)) segment.indexes.clear();
+                repairUsage(failure);
+                throw failure;
+            }
             remaining.remove();
         }
     }
@@ -637,23 +905,51 @@ public final class QueueLog implements AutoCloseable {
      * without side effects when this instance no longer owns the writer lock.
      */
     synchronized boolean prepareForDeletion() throws IOException {
+        return prepareForDeletion(LogStore.DEFAULT_DELETION_SYNC);
+    }
+
+    synchronized boolean prepareForDeletion(LogStore.DeletionSync deletionSync) throws IOException {
         if (closed || writerLock == null || !writerLock.isValid()) {
+            return false;
+        }
+        if (Files.isSymbolicLink(directory)) {
+            throw new IOException("linked queue directory " + directory);
+        }
+        // A renamed/replaced queue directory keeps this object's writer lock valid on the
+        // old inode while a new .lock is installed at the same path. Only tombstone the
+        // directory this instance still owns.
+        Path currentLock = directory.resolve(LOCK_FILE_NAME);
+        java.nio.file.attribute.BasicFileAttributes currentAttributes = Files.readAttributes(currentLock,
+                java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!ownsCurrentLockFile(currentLock, currentAttributes.fileKey(), currentAttributes.creationTime())) {
             return false;
         }
         // A regular file is the only marker shape that may authorize cleanup. Check it
         // before opening the marker: opening a symlink with CREATE/WRITE would follow it
         // and could make a failed delete look like a committed tombstone later on.
         LogStore.hasDeletionMarker(directory);
-        try {
-            LogStore.writeDeletionMarker(directory);
-        } catch (IOException failure) {
-            if (!Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER),
-                    LinkOption.NOFOLLOW_LINKS)) {
-                throw failure;
-            }
-            // The marker exists (possibly from a force error); the tombstone is present.
-        }
+        // Force the marker file and its directory entry while this instance still owns
+        // the writer lock. A force failure propagates before the caller closes this log
+        // or can unlink any data; an already created marker stays for an idempotent
+        // retry that re-forces both the file and the directory entry.
+        LogStore.writeDeletionMarker(directory, deletionSync);
         return true;
+    }
+
+    private boolean ownsCurrentLockFile(Path currentLock, Object currentKey,
+                                        java.nio.file.attribute.FileTime currentCreationTime) {
+        if (lockFileKey != null && currentKey != null) {
+            return Objects.equals(lockFileKey, currentKey);
+        }
+        if (lockCreationTime != null && currentCreationTime != null
+                && !lockCreationTime.equals(currentCreationTime)) {
+            return false;
+        }
+        // Some filesystems do not expose a fileKey (notably Windows when the file is held
+        // open). Fall back to a JVM-wide registry of the path currently owned by a live
+        // writer so a stale cached instance cannot tombstone a replacement generation
+        // opened by another LogStore in the same process.
+        return LOCK_OWNERS.get(currentLock) == this;
     }
 
     @Override
@@ -662,10 +958,20 @@ public final class QueueLog implements AutoCloseable {
             return;
         }
         IOException failure = null;
+        boolean ownsLockPath = false;
+        if (checkpointDirty || !obsoleteSegments.isEmpty()) {
+            try {
+                ownsLockPath = stillOwnsCurrentLockPath();
+            } catch (IOException probeFailure) {
+                failure = probeFailure;
+            }
+        }
         // The deletion marker makes this generation unreachable; its checkpoint must not
         // be resurrected while LogStore is wiping the directory.
-        if (!Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER), LinkOption.NOFOLLOW_LINKS)
-                && (checkpointDirty || !obsoleteSegments.isEmpty())) {
+        if (failure == null
+                && !Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER), LinkOption.NOFOLLOW_LINKS)
+                && (checkpointDirty || !obsoleteSegments.isEmpty())
+                && ownsLockPath) {
             try {
                 completePendingAckWork();
             } catch (IOException ackFailure) {
@@ -673,6 +979,12 @@ public final class QueueLog implements AutoCloseable {
             }
         }
         closed = true;
+        try {
+            closeReader();
+        } catch (IOException closeFailure) {
+            if (failure == null) failure = closeFailure;
+            else failure.addSuppressed(closeFailure);
+        }
         try {
             closeAppendChannel();
         } catch (IOException closeFailure) {
@@ -696,6 +1008,17 @@ public final class QueueLog implements AutoCloseable {
         }
     }
 
+    private boolean stillOwnsCurrentLockPath() throws IOException {
+        Path currentLock = directory.resolve(LOCK_FILE_NAME);
+        try {
+            java.nio.file.attribute.BasicFileAttributes current = Files.readAttributes(currentLock,
+                    java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return ownsCurrentLockFile(currentLock, current.fileKey(), current.creationTime());
+        } catch (java.nio.file.NoSuchFileException missing) {
+            return false;
+        }
+    }
+
     private void closeAppendChannel() throws IOException {
         Segment segment = active;
         active = null;
@@ -710,7 +1033,7 @@ public final class QueueLog implements AutoCloseable {
     private FileChannel appendChannel(Segment target) throws IOException {
         FileChannel channel = target.appendChannel;
         if (channel == null) {
-            channel = FileChannel.open(target.dataPath,
+            channel = StorageFiles.open(target.dataPath,
                     StandardOpenOption.READ, StandardOpenOption.WRITE);
             target.appendChannel = channel;
         }
@@ -724,7 +1047,7 @@ public final class QueueLog implements AutoCloseable {
             channel.force(true);
             return;
         }
-        try (FileChannel reopened = FileChannel.open(target.dataPath, StandardOpenOption.WRITE)) {
+        try (FileChannel reopened = StorageFiles.open(target.dataPath, StandardOpenOption.WRITE)) {
             reopened.truncate(start);
             reopened.force(true);
         }
@@ -745,6 +1068,9 @@ public final class QueueLog implements AutoCloseable {
     }
 
     private void releaseWriterLock() throws IOException {
+        synchronized (LOCK_OWNERS) {
+            LOCK_OWNERS.remove(directory.resolve(LOCK_FILE_NAME), this);
+        }
         FileLock lock = writerLock;
         writerLock = null;
         IOException failure = null;
@@ -784,6 +1110,16 @@ public final class QueueLog implements AutoCloseable {
         }
     }
 
+    private static long decodedBytes(ParsedBatch batch) {
+        long bytes = 0;
+        for (MessageContent message : batch.messages()) {
+            for (AmqpFrame frame : message.frames()) {
+                bytes += frame.wireSize();
+            }
+        }
+        return bytes;
+    }
+
     private void markPoisoned(Throwable rollbackFailure) {
         if (poisoningFailure == null) {
             poisoningFailure = new IOException("queue log is poisoned after a failed append rollback: "
@@ -798,31 +1134,32 @@ public final class QueueLog implements AutoCloseable {
     }
 
     private byte[] encodeBatch(List<MessageContent> messages) {
-        byte[] payload = FrameLogCodec.encodePayload(messages, config.maxBatchBytes());
-        if (payload.length > config.maxBatchBytes()) {
+        int payloadLength = FrameLogCodec.encodedPayloadSize(messages, config.maxBatchBytes());
+        if (payloadLength > config.maxBatchBytes()) {
             throw new IllegalArgumentException("batch payload exceeds the configured maximum");
         }
-        ByteBuffer batch = ByteBuffer.allocate(BATCH_HEADER_BYTES + payload.length);
-        batch.putInt(FORMAT_VERSION);
-        batch.putInt(payload.length);
-        batch.putInt(messages.size());
+        byte[] batch = new byte[BATCH_HEADER_BYTES + payloadLength];
+        ByteBuffer envelope = ByteBuffer.wrap(batch);
+        envelope.putInt(FORMAT_VERSION);
+        envelope.putInt(payloadLength);
+        envelope.putInt(messages.size());
+        FrameLogCodec.encodePayloadInto(messages, config.maxBatchBytes(), batch, BATCH_HEADER_BYTES);
         CRC32C crc = new CRC32C();
-        crc.update(batch.array(), 0, CRC_OFFSET);
-        crc.update(payload);
-        batch.putInt((int) crc.getValue());
-        batch.put(payload);
-        return batch.array();
+        crc.update(batch, 0, CRC_OFFSET);
+        crc.update(batch, BATCH_HEADER_BYTES, payloadLength);
+        ByteBuffer.wrap(batch).putInt(CRC_OFFSET, (int) crc.getValue());
+        return batch;
     }
 
     private Segment segmentFor(long sequence) throws IOException {
-        Segment found = null;
-        for (Segment segment : segments) {
-            if (segment.baseSequence <= sequence) {
-                found = segment;
-            } else {
-                break;
-            }
+        int low = 0;
+        int high = segments.size();
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (segments.get(mid).baseSequence <= sequence) low = mid + 1;
+            else high = mid;
         }
+        Segment found = low == 0 ? null : segments.get(low - 1);
         if (found == null || sequence >= found.baseSequence + found.messageCount) {
             throw new IOException("no segment contains seq " + sequence);
         }
@@ -841,9 +1178,19 @@ public final class QueueLog implements AutoCloseable {
         Files.deleteIfExists(DurableEndCheckpointFile.temporaryPath(directory));
         List<Path> paths = new ArrayList<>();
         try (Stream<Path> files = Files.list(directory)) {
-            files.filter(Files::isRegularFile)
-                    .filter(path -> SEGMENT_NAME.matcher(path.getFileName().toString()).matches())
-                    .forEach(paths::add);
+            for (Path path : files.toList()) {
+                if (!SEGMENT_NAME.matcher(path.getFileName().toString()).matches()) {
+                    continue;
+                }
+                // A segment-named symlink or directory must fail recovery closed. Filtering
+                // non-regular entries out would silently drop that generation and could let
+                // this queue reopen at an earlier sequence or truncate a valid tail.
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new CorruptedLogException("segment entry is not a regular file: "
+                            + path.getFileName());
+                }
+                paths.add(path);
+            }
         }
         paths.sort((left, right) -> left.getFileName().toString().compareTo(right.getFileName().toString()));
 
@@ -867,9 +1214,39 @@ public final class QueueLog implements AutoCloseable {
          * all of them, so only the retained chain from checkpointBase must be contiguous.
          */
         List<ScannedSegment> scanned = new ArrayList<>();
+        List<Path> obsolete = new ArrayList<>();
         for (int index = 0; index < paths.size(); index++) {
             Path dataPath = paths.get(index);
             long baseSequence = parseBaseSequence(dataPath);
+            if (baseSequence < checkpointBase) {
+                // The checkpoint already authorises deleting this whole generation. Its
+                // payload is not part of the recovered state, so a leftover damaged or
+                // partially cleaned segment must not block the queue from opening; it is
+                // unlinked below once the retained chain has been validated.
+                long nextBase = index + 1 < paths.size()
+                        ? parseBaseSequence(paths.get(index + 1)) : Long.MAX_VALUE;
+                if (nextBase <= checkpointBase) {
+                    // The next segment's first sequence bounds this one without decoding it.
+                    obsolete.add(dataPath);
+                    continue;
+                }
+                if (nextBase != Long.MAX_VALUE) {
+                    throw new CorruptedLogException("checkpoint low watermark " + checkpointBase
+                            + " splits segment " + dataPath.getFileName()
+                            + " (next segment starts at seq " + nextBase + ")");
+                }
+                // The newest segment has no successor to bound it. Validate its envelope
+                // chain (accepting the usual torn tail) so a low watermark cannot point
+                // into the middle of the only remaining segment.
+                ScanResult scan = scanSegment(dataPath, baseSequence, true);
+                long end = Math.addExact(baseSequence, scan.messageCount());
+                if (end > checkpointBase) {
+                    throw new CorruptedLogException("checkpoint low watermark " + checkpointBase
+                            + " splits segment " + dataPath.getFileName() + " ending at seq " + end);
+                }
+                obsolete.add(dataPath);
+                continue;
+            }
             boolean retainedNewest = index == recoverableTail;
             ScanResult scan = scanSegment(dataPath, baseSequence, retainedNewest);
             scanned.add(new ScannedSegment(dataPath, indexPath(baseSequence), baseSequence, scan, retainedNewest));
@@ -912,11 +1289,9 @@ public final class QueueLog implements AutoCloseable {
 
         // Validation passed. A checkpoint below this low watermark authorises only fully
         // covered stale segments to be removed; unlink those and any orphaned indexes.
-        for (ScannedSegment segment : scanned) {
-            if (segment.baseSequence() < checkpointBase) {
-                Files.deleteIfExists(segment.indexPath());
-                Files.deleteIfExists(segment.dataPath());
-            }
+        for (Path dataPath : obsolete) {
+            Files.deleteIfExists(indexPath(parseBaseSequence(dataPath)));
+            Files.deleteIfExists(dataPath);
         }
         deleteReclaimedOrphanIndexes(checkpointBase);
 
@@ -933,7 +1308,7 @@ public final class QueueLog implements AutoCloseable {
             ScanResult scan = scannedSegment.scan();
             discarded += scan.discardedTailBytes();
             if (scan.discardedTailBytes() > 0) {
-                try (FileChannel writer = FileChannel.open(scannedSegment.dataPath(), StandardOpenOption.WRITE)) {
+                try (FileChannel writer = StorageFiles.open(scannedSegment.dataPath(), StandardOpenOption.WRITE)) {
                     writer.truncate(scan.bytes());
                 }
             }
@@ -949,10 +1324,12 @@ public final class QueueLog implements AutoCloseable {
             segment.messageCount = scan.messageCount();
             segment.size = scan.bytes();
             segment.indexes.addAll(scan.indexes());
-            // Recovery cannot know which page-cache writes from a previous process survived
-            // a power boundary. Conservatively treat every recovered (or repaired) segment
-            // as unforced so the next acknowledgement checkpoints only after forceData().
-            segment.unforced = true;
+            // Re-force repaired files and segments beyond proven durable boundaries.
+            long forcedThrough = Math.max(checkpointNext,
+                    durableEndCheckpoint == null ? 0 : durableEndCheckpoint.nextSequence());
+            if (scan.discardedTailBytes() > 0 || segment.baseSequence + segment.messageCount > forcedThrough) {
+                dirty.add(segment);
+            }
             if (fromDisk != null && fromDisk.equals(scan.indexes())) {
                 loaded++;
             } else {
@@ -1003,11 +1380,13 @@ public final class QueueLog implements AutoCloseable {
         long messageCount = 0;
         long nextBatchSequence = baseSequence;
         List<IndexEntry> indexes = new ArrayList<>();
-        try (FileChannel channel = FileChannel.open(dataPath, StandardOpenOption.READ)) {
+        try (FileChannel channel = StorageFiles.open(dataPath, StandardOpenOption.READ)) {
+            validationOpens++;
             while (offset < fileSize) {
                 ParsedBatch parsed;
                 try {
-                    parsed = readBatch(channel, offset, fileSize);
+                    parsed = readBatch(channel, offset, fileSize, allowInvalidTail);
+                    validationDecodes++;
                 } catch (InvalidBatchException invalid) {
                     if (!allowInvalidTail) {
                         throw new CorruptedLogException("sealed segment " + dataPath.getFileName()
@@ -1029,6 +1408,17 @@ public final class QueueLog implements AutoCloseable {
     }
 
     private ParsedBatch readBatch(FileChannel channel, long offset, long limit) throws IOException {
+        return readBatch(channel, offset, limit, true);
+    }
+
+    /**
+     * Reads one batch envelope and payload. Sealed segments only need the envelope fields,
+     * CRC and count during preflight; decoding every AMQP content frame there would make
+     * recovery O(log size) with large temporary objects for data that is validated again
+     * when it is actually read. The newest (possibly torn) segment still decodes fully.
+     */
+    private ParsedBatch readBatch(FileChannel channel, long offset, long limit, boolean decodeFrames)
+            throws IOException {
         if (limit - offset < BATCH_HEADER_BYTES) {
             throw new InvalidBatchException("incomplete batch envelope: only " + (limit - offset) + " bytes");
         }
@@ -1062,11 +1452,15 @@ public final class QueueLog implements AutoCloseable {
                 throw new InvalidBatchException("CRC-32C mismatch");
             }
             List<MessageContent> messages;
-            try {
-                messages = FrameLogCodec.decodePayload(payload, messageCount);
-            } catch (RuntimeException malformed) {
-                throw new InvalidBatchException("invalid AMQP content frames: " + malformed.getMessage(),
-                        malformed);
+            if (decodeFrames) {
+                try {
+                    messages = FrameLogCodec.decodePayload(payload, messageCount);
+                } catch (RuntimeException malformed) {
+                    throw new InvalidBatchException("invalid AMQP content frames: " + malformed.getMessage(),
+                            malformed);
+                }
+            } else {
+                messages = java.util.Collections.nCopies(messageCount, (MessageContent) null);
             }
             return new ParsedBatch(messages, payloadLength);
         } catch (EOFException truncated) {
@@ -1107,7 +1501,7 @@ public final class QueueLog implements AutoCloseable {
         bytes.putLong(entry.sequence);
         bytes.putLong(entry.position);
         bytes.flip();
-        try (FileChannel channel = FileChannel.open(indexFile,
+        try (FileChannel channel = StorageFiles.open(indexFile,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
             while (bytes.hasRemaining()) {
                 channel.write(bytes);
@@ -1116,10 +1510,10 @@ public final class QueueLog implements AutoCloseable {
     }
 
     private static List<IndexEntry> readIndex(Path indexFile, long segmentSize) throws IOException {
-        if (!Files.isRegularFile(indexFile)) {
+        if (!Files.isRegularFile(indexFile, LinkOption.NOFOLLOW_LINKS)) {
             return null;
         }
-        byte[] bytes = Files.readAllBytes(indexFile);
+        byte[] bytes = StorageFiles.readAllBytes(indexFile);
         if (bytes.length == 0 || bytes.length % INDEX_ENTRY_BYTES != 0) {
             return null;
         }
@@ -1149,7 +1543,7 @@ public final class QueueLog implements AutoCloseable {
             bytes.putLong(entry.position);
         }
         bytes.flip();
-        try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE,
+        try (FileChannel channel = StorageFiles.open(temporary, StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
             while (bytes.hasRemaining()) {
                 channel.write(bytes);
@@ -1193,7 +1587,6 @@ public final class QueueLog implements AutoCloseable {
         private long messageCount;
         private long size;
         private FileChannel appendChannel;
-        private boolean unforced;
 
         private Segment(long baseSequence, Path dataPath, Path indexPath) {
             this.baseSequence = baseSequence;
@@ -1219,6 +1612,18 @@ public final class QueueLog implements AutoCloseable {
     private record Recovery(List<Segment> segments, long nextSequence, RecoveryReport report,
                             Segment active) {
     }
+
+    @FunctionalInterface
+    interface CleanupDeleter {
+        boolean deleteIfExists(Path path) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface AppendWriteHook {
+        void beforeWrite(Path dataPath, boolean created, long start) throws IOException;
+    }
+
+    private static final AppendWriteHook NO_WRITE_HOOK = (path, created, start) -> { };
 
     private static final class InvalidBatchException extends RuntimeException {
         private InvalidBatchException(String message) {

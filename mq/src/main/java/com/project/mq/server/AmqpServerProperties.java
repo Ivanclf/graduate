@@ -33,6 +33,25 @@ public class AmqpServerProperties {
     private Path storageDirectory;
     private long storageSegmentBytes = LogConfig.DEFAULT_MAX_SEGMENT_BYTES;
     private long storageIndexIntervalBytes = LogConfig.DEFAULT_INDEX_INTERVAL_BYTES;
+    private boolean reuseInboundBody = true;
+    private boolean directBodyEncoding;
+    private int deliveryBatchCount = 16;
+
+    public boolean isReuseInboundBody() { return reuseInboundBody; }
+    public void setReuseInboundBody(boolean value) { reuseInboundBody = value; }
+    public boolean isDirectBodyEncoding() { return directBodyEncoding; }
+    public void setDirectBodyEncoding(boolean value) { directBodyEncoding = value; }
+    public int getDeliveryBatchCount() { return deliveryBatchCount; }
+    public void setDeliveryBatchCount(int value) {
+        if (value < 1 || value > 16) throw new IllegalArgumentException("deliveryBatchCount must be 1..16");
+        deliveryBatchCount = value;
+    }
+
+    private int confirmBatchCount = 1;
+    private int confirmBatchBytes = 256 * 1024;
+    private Duration confirmBatchWait = Duration.ofMillis(2);
+    private boolean multipleConfirms;
+
     private int storageMaxBatchBytes = LogConfig.DEFAULT_MAX_BATCH_BYTES;
     private long memoryHighWatermarkBytes = 64L * 1024 * 1024;
     private long memoryLowWatermarkBytes = 32L * 1024 * 1024;
@@ -40,6 +59,8 @@ public class AmqpServerProperties {
     private long storageLowWatermarkBytes = 24L * 1024 * 1024;
     private Duration memoryMonitorInterval = Duration.ofSeconds(1);
     private Duration maxReadPause = Duration.ofSeconds(60);
+    private Duration pendingContentTimeout = Duration.ofSeconds(60);
+    private Duration pendingContentMaxDuration = Duration.ofMinutes(5);
 
     public String getHost() {
         return host;
@@ -157,6 +178,15 @@ public class AmqpServerProperties {
         this.storageIndexIntervalBytes = storageIndexIntervalBytes;
     }
 
+    public int getConfirmBatchCount() { return confirmBatchCount; }
+    public void setConfirmBatchCount(int count) { confirmBatchCount = count; }
+    public int getConfirmBatchBytes() { return confirmBatchBytes; }
+    public void setConfirmBatchBytes(int bytes) { confirmBatchBytes = bytes; }
+    public Duration getConfirmBatchWait() { return confirmBatchWait; }
+    public void setConfirmBatchWait(Duration wait) { confirmBatchWait = wait; }
+    public boolean isMultipleConfirms() { return multipleConfirms; }
+    public void setMultipleConfirms(boolean multiple) { multipleConfirms = multiple; }
+
     public int getStorageMaxBatchBytes() {
         return storageMaxBatchBytes;
     }
@@ -237,12 +267,45 @@ public class AmqpServerProperties {
         this.maxReadPause = maxReadPause;
     }
 
+    /**
+     * Maximum time between valid content frames for an accepted publish while the
+     * connection is not intentionally read-paused. A stalled header or partial body is
+     * closed at this deadline so its reserved assembly budget cannot pin all publishers.
+     */
+    public Duration getPendingContentTimeout() {
+        return pendingContentTimeout;
+    }
+
+    public void setPendingContentTimeout(Duration pendingContentTimeout) {
+        this.pendingContentTimeout = pendingContentTimeout;
+    }
+
+    /**
+     * Absolute lifetime of one accepted but incomplete content message, measured from
+     * basic.publish while server-imposed read pauses are excluded. Unlike the idle
+     * timeout this cap cannot be renewed by tiny frames, so slow-drip traffic cannot pin
+     * the broker's assembly budget indefinitely. An idle timeout larger than this value
+     * is used as the effective overall cap.
+     */
+    public Duration getPendingContentMaxDuration() {
+        return pendingContentMaxDuration;
+    }
+
+    public void setPendingContentMaxDuration(Duration pendingContentMaxDuration) {
+        this.pendingContentMaxDuration = pendingContentMaxDuration;
+    }
+
     LogConfig logConfig() {
         return new LogConfig(storageSegmentBytes, storageIndexIntervalBytes, storageMaxBatchBytes);
     }
 
     /** Fail early on values that cannot form a valid tune proposal or listen address. */
     void validate() {
+        if (confirmBatchCount < 1 || confirmBatchCount > 4096 || confirmBatchBytes <= 0
+                || confirmBatchWait == null || confirmBatchWait.isNegative() || confirmBatchWait.isZero()
+                || confirmBatchWait.compareTo(Duration.ofSeconds(1)) > 0) {
+            throw new IllegalArgumentException("mq.amqp confirm batch requires count 1..4096, positive bytes and wait in (0, 1s]");
+        }
         Objects.requireNonNull(host, "host");
         if (host.isBlank()) {
             throw new IllegalArgumentException("mq.amqp.host must not be blank");
@@ -331,6 +394,28 @@ public class AmqpServerProperties {
             maxReadPause.toNanos();
         } catch (ArithmeticException tooLarge) {
             throw new IllegalArgumentException("mq.amqp.max-read-pause is too large: " + maxReadPause, tooLarge);
+        }
+        Objects.requireNonNull(pendingContentTimeout, "pendingContentTimeout");
+        if (pendingContentTimeout.isZero() || pendingContentTimeout.isNegative()) {
+            throw new IllegalArgumentException("mq.amqp.pending-content-timeout must be positive, got "
+                    + pendingContentTimeout);
+        }
+        try {
+            pendingContentTimeout.toNanos();
+        } catch (ArithmeticException tooLarge) {
+            throw new IllegalArgumentException("mq.amqp.pending-content-timeout is too large: "
+                    + pendingContentTimeout, tooLarge);
+        }
+        Objects.requireNonNull(pendingContentMaxDuration, "pendingContentMaxDuration");
+        if (pendingContentMaxDuration.isZero() || pendingContentMaxDuration.isNegative()) {
+            throw new IllegalArgumentException("mq.amqp.pending-content-max-duration must be positive, got "
+                    + pendingContentMaxDuration);
+        }
+        try {
+            pendingContentMaxDuration.toNanos();
+        } catch (ArithmeticException tooLarge) {
+            throw new IllegalArgumentException("mq.amqp.pending-content-max-duration is too large: "
+                    + pendingContentMaxDuration, tooLarge);
         }
         LogConfig config = logConfig();
         if (storageDirectory != null) {

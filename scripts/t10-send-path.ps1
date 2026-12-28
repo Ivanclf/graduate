@@ -7,6 +7,8 @@ param(
     [switch]$AllowDirty
 )
 
+# OutputDirectory is the evidence base: every invocation writes a fresh run-* child and
+# atomically updates latest.txt in the base only after the run's validation succeeds.
 $ErrorActionPreference = "Stop"
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -18,33 +20,138 @@ if ([string]::IsNullOrWhiteSpace($DataDirectory)) {
 if ([string]::IsNullOrWhiteSpace($RunId)) {
     $RunId = [Guid]::NewGuid().ToString("N")
 }
-$resultDir = [System.IO.Path]::GetFullPath($OutputDirectory)
+$invariant = [Globalization.CultureInfo]::InvariantCulture
+$outputBase = [System.IO.Path]::GetFullPath($OutputDirectory)
 $dataDir = [System.IO.Path]::GetFullPath($DataDirectory)
-[System.IO.Directory]::CreateDirectory($resultDir) | Out-Null
-[System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
 
-$commit = (& git -C $projectRoot rev-parse HEAD 2>$null | Out-String).Trim()
-$trackedDirty = (& git -C $projectRoot status --porcelain --untracked-files=no 2>$null | Out-String).Trim()
-$allDirty = (& git -C $projectRoot status --porcelain --untracked-files=all 2>$null | Out-String).Trim()
+function Invoke-NativeLogged {
+    param([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string[]]$ArgumentList,
+        [Parameter(Mandatory)][string]$LogPath)
+    # Windows PowerShell 5.1 turns redirected native stderr into a terminating error while
+    # ErrorActionPreference is Stop. Redirect under Continue and return the real exit code.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $FilePath @ArgumentList 2>&1 | ForEach-Object { [string]$_ } |
+            Set-Content -LiteralPath $LogPath -Encoding UTF8
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
+function Invoke-NativeCaptured {
+    param([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string[]]$ArgumentList)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = ((& $FilePath @ArgumentList 2>$null | Out-String).Trim())
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            throw "native command failed with exit $code`: $FilePath $($ArgumentList -join ' ')"
+        }
+        return $output
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
+$commit = Invoke-NativeCaptured -FilePath "git" -ArgumentList @("-C", $projectRoot, "rev-parse", "HEAD")
+$trackedDirty = Invoke-NativeCaptured -FilePath "git" -ArgumentList @(
+    "-C", $projectRoot, "status", "--porcelain", "--untracked-files=no")
+$allDirty = Invoke-NativeCaptured -FilePath "git" -ArgumentList @(
+    "-C", $projectRoot, "status", "--porcelain", "--untracked-files=all")
 if ($allDirty.Length -gt 0 -and -not $AllowDirty) {
     [Console]::Error.WriteLine("T10 final evidence requires a clean nonignored working tree. " +
         "Commit the tracked inputs or pass -AllowDirty only for exploratory runs.")
     exit 2
 }
 
-$derivedFiles = @(
-    "summary.txt", "raw-rounds.csv", "summary.csv", "latency-samples.csv", "metadata.txt",
-    "run.log", "package.log", "invocation.txt", "package.exit.txt", "run.exit.txt"
-)
-foreach ($name in $derivedFiles) {
-    $candidate = Join-Path $resultDir $name
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-        Remove-Item -LiteralPath $candidate -Force
+function Assert-IgnoredOrOutsideRepository([string]$Path, [string]$Name) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if (-not $full.StartsWith($projectRoot + [System.IO.Path]::DirectorySeparatorChar,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+    $relative = $full.Substring($projectRoot.Length + 1).Replace('\', '/')
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & git -C $projectRoot check-ignore -q -- $relative
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0) {
+        throw "$Name must be outside the repository or git-ignored, otherwise the benchmark's own output makes the working tree dirty: $full"
     }
 }
 
+# The Java benchmark re-checks git cleanliness after this script creates its run
+# directories, so output/data inside the repository must be ignored up front.
+Assert-IgnoredOrOutsideRepository $outputBase "OutputDirectory"
+Assert-IgnoredOrOutsideRepository $dataDir "DataDirectory"
+
+if ([System.IO.File]::Exists($outputBase)) {
+    throw "OutputDirectory is a file, not a directory: $outputBase"
+}
+
+function New-EvidenceRunDirectory([string]$BaseDirectory) {
+    for ($attempt = 0; $attempt -lt 32; $attempt++) {
+        $name = "run-" + [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ", $invariant) + "-" + ([Guid]::NewGuid().ToString("N")).Substring(0, 8)
+        $candidate = Join-Path $BaseDirectory $name
+        if (-not (Test-Path -LiteralPath $candidate)) {
+            [void][System.IO.Directory]::CreateDirectory($candidate)
+            return @{ BaseDirectory = $BaseDirectory; RunDirectoryName = $name; RunDirectory = $candidate }
+        }
+    }
+    throw "could not allocate a unique run directory below $BaseDirectory"
+}
+
+function Set-LatestEvidencePointer([string]$BaseDirectory, [string]$RunDirectoryName) {
+    $latestPath = Join-Path $BaseDirectory "latest.txt"
+    $temporaryPath = Join-Path $BaseDirectory (".latest.txt." + [Guid]::NewGuid().ToString("N") + ".tmp")
+    if ([System.IO.Directory]::Exists($latestPath)) {
+        throw "latest.txt is a directory, refusing to replace it: $latestPath"
+    }
+    $bytes = ([System.Text.UTF8Encoding]::new($false)).GetBytes($RunDirectoryName + "`n")
+    $stream = [System.IO.File]::Open($temporaryPath, [System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally {
+        $stream.Dispose()
+    }
+    try {
+        if ([System.IO.File]::Exists($latestPath)) {
+            # File.Replace is atomic and never unlinks the old pointer before installing
+            # the new one. Move-Item -Force on PowerShell 5.1 deletes the destination first.
+            [System.IO.File]::Replace($temporaryPath, $latestPath, [NullString]::Value, $true)
+        } else {
+            try {
+                [System.IO.File]::Move($temporaryPath, $latestPath)
+            } catch [System.IO.IOException] {
+                if (-not [System.IO.File]::Exists($latestPath)) { throw }
+                [System.IO.File]::Replace($temporaryPath, $latestPath, [NullString]::Value, $true)
+            }
+        }
+    } finally {
+        if ([System.IO.File]::Exists($temporaryPath)) {
+            [System.IO.File]::Delete($temporaryPath)
+        }
+    }
+}
+
+[void][System.IO.Directory]::CreateDirectory($outputBase)
+$runInfo = New-EvidenceRunDirectory $outputBase
+$resultDir = $runInfo.RunDirectory
+$runDirectoryName = $runInfo.RunDirectoryName
+[void][System.IO.Directory]::CreateDirectory($dataDir)
+
 $maven = (Get-Command mvn -ErrorAction Stop).Source
-$jar = Join-Path $projectRoot "mq/target/mq-0.0.1-SNAPSHOT.jar"
+$sourceJar = Join-Path $projectRoot "mq/target/mq-0.0.1-SNAPSHOT.jar"
+$jar = Join-Path $resultDir "executed-mq-t10.jar"
 $packageLog = Join-Path $resultDir "package.log"
 $runLog = Join-Path $resultDir "run.log"
 
@@ -52,22 +159,56 @@ function Write-ExitCode([string]$Path, [int]$Code) {
     [System.IO.File]::WriteAllText($Path, [string]$Code)
 }
 
-& $maven -o -B -ntp -f (Join-Path $projectRoot "mq/pom.xml") -DskipTests package *> $packageLog
-$packageExit = $LASTEXITCODE
-Write-ExitCode (Join-Path $resultDir "package.exit.txt") $packageExit
+function Enter-MqBuildLock {
+    $lockDirectory = Join-Path $projectRoot "experiments"
+    [void][System.IO.Directory]::CreateDirectory($lockDirectory)
+    $lockPath = Join-Path $lockDirectory ".mq-build.lock"
+    $deadline = [DateTime]::UtcNow.AddMinutes(10)
+    while ($true) {
+        try {
+            return [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch [System.IO.IOException] {
+            if ([DateTime]::UtcNow -ge $deadline) {
+                throw "timed out waiting for the shared MQ build lock: $lockPath"
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
+$packageExit = 0
+$buildLock = Enter-MqBuildLock
+try {
+    $packageExit = Invoke-NativeLogged -FilePath $maven -ArgumentList @(
+        "-o", "-B", "-ntp", "-f", (Join-Path $projectRoot "mq/pom.xml"),
+        "-DskipTests", "clean", "package") -LogPath $packageLog
+    Write-ExitCode (Join-Path $resultDir "package.exit.txt") $packageExit
+    if ($packageExit -eq 0) {
+        if (-not (Test-Path -LiteralPath $sourceJar -PathType Leaf)) {
+            throw "packaged benchmark jar not found after packaging: $sourceJar"
+        }
+        $sourceHashBefore = (Get-FileHash -LiteralPath $sourceJar -Algorithm SHA256).Hash.ToLowerInvariant()
+        [System.IO.File]::Copy($sourceJar, $jar, $true)
+        $sourceHashAfter = (Get-FileHash -LiteralPath $sourceJar -Algorithm SHA256).Hash.ToLowerInvariant()
+        $archivedHash = (Get-FileHash -LiteralPath $jar -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($sourceHashBefore -ne $sourceHashAfter -or $archivedHash -ne $sourceHashAfter) {
+            throw "mq jar changed while being archived for T10; refusing mixed-version evidence"
+        }
+    }
+} finally {
+    $buildLock.Dispose()
+}
 if ($packageExit -ne 0) {
     [Console]::Error.WriteLine("mq packaging failed with exit $packageExit; see $packageLog")
     exit $packageExit
 }
 if (-not (Test-Path -LiteralPath $jar -PathType Leaf)) {
-    throw "packaged benchmark jar not found after packaging: $jar"
+    throw "archived benchmark jar not found after packaging: $jar"
 }
 $jarDigest = (Get-FileHash -LiteralPath $jar -Algorithm SHA256).Hash.ToLowerInvariant()
-$previousPreference = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-$javaVersionLine = (& java --version | Select-Object -First 1 | Out-String).Trim()
-$mavenVersionLine = (& $maven --version | Select-Object -First 1 | Out-String).Trim()
-$ErrorActionPreference = $previousPreference
+$javaVersionLine = ((Invoke-NativeCaptured -FilePath "java" -ArgumentList @("--version")) -split "`r?`n")[0]
+$mavenVersionLine = ((Invoke-NativeCaptured -FilePath $maven -ArgumentList @("--version")) -split "`r?`n")[0]
 
 [System.IO.File]::WriteAllText((Join-Path $resultDir "invocation.txt"), @"
 started_utc=$([DateTime]::UtcNow.ToString('o'))
@@ -83,7 +224,8 @@ java_version=$javaVersionLine
 maven_version=$mavenVersionLine
 entrypoint=com.project.mq.benchmark.SendPathBenchmark
 launcher=org.springframework.boot.loader.launch.PropertiesLauncher via -Dloader.main
-executed_artifact=mq/target/mq-0.0.1-SNAPSHOT.jar (packaged in this invocation)
+executed_artifact=executed-mq-t10.jar (archived from mq/target/mq-0.0.1-SNAPSHOT.jar in this invocation)
+source_broker_jar=mq/target/mq-0.0.1-SNAPSHOT.jar
 data_directory=$dataDir
 note=Real loopback TCP with Netty; copy and FileRegion frame paths; process and server-thread CPU measured for each timed round.
 "@)
@@ -102,8 +244,7 @@ $benchmarkArgs = @(
 if ($AllowDirty) {
     $benchmarkArgs += "--allow-dirty"
 }
-& java @benchmarkArgs *> $runLog
-$runExit = $LASTEXITCODE
+$runExit = Invoke-NativeLogged -FilePath "java" -ArgumentList $benchmarkArgs -LogPath $runLog
 Write-ExitCode (Join-Path $resultDir "run.exit.txt") $runExit
 if ($runExit -ne 0) {
     [Console]::Error.WriteLine("T10 benchmark failed with exit $runExit; see $runLog")
@@ -177,5 +318,6 @@ if ($expectedMessages -le 0 -or $expectedMessages -ne $observedMessages -or $sam
     [Console]::Error.WriteLine("latency-samples.csv row count does not match validated messages")
     exit 1
 }
+Set-LatestEvidencePointer $outputBase $runDirectoryName
 Get-Content -LiteralPath $summaryPath
 exit 0

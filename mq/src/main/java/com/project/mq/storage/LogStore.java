@@ -35,46 +35,170 @@ public final class LogStore implements AutoCloseable {
     private final Path root;
     private final LogConfig config;
     private final FileDeleter fileDeleter;
+    private final DeletionSync deletionSync;
     private final Map<String, QueueLog> queues = new LinkedHashMap<>();
-    private boolean closed;
+    private volatile boolean closed;
+    private final java.util.concurrent.atomic.AtomicLong retained = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong failureEpoch =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final Object measurementLock = new Object();
+    private final java.util.concurrent.ConcurrentMap<Path, Usage> usage = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile long metadataBytes;
+    private volatile boolean measurementFailed;
 
     public LogStore(Path root, LogConfig config) throws IOException {
-        this(root, config, Files::deleteIfExists);
+        this(root, config, Files::deleteIfExists, DEFAULT_DELETION_SYNC);
     }
 
     LogStore(Path root, LogConfig config, FileDeleter fileDeleter) throws IOException {
-        this.root = Objects.requireNonNull(root, "root").toAbsolutePath().normalize();
+        this(root, config, fileDeleter, DEFAULT_DELETION_SYNC);
+    }
+
+    LogStore(Path root, LogConfig config, FileDeleter fileDeleter, DeletionSync deletionSync)
+            throws IOException {
+        Objects.requireNonNull(root, "root");
+        if (!Files.isDirectory(root)) Files.createDirectories(root);
+        this.root = root.toRealPath();
         this.config = Objects.requireNonNull(config, "config");
         this.fileDeleter = Objects.requireNonNull(fileDeleter, "fileDeleter");
-        Files.createDirectories(this.root);
+        this.deletionSync = Objects.requireNonNull(deletionSync, "deletionSync");
+        reconcile();
     }
 
     public LogConfig config() {
         return config;
     }
 
-    /**
-     * Actual on-disk sizes of retained data segments and sparse index files under the
-     * queue directories. The filesystem is authoritative rather than the cached map:
-     * after a failed deletion the QueueLog has been removed from {@code queues} but its
-     * tombstoned .log/.index files still consume storage until an unlink succeeds. Scan
-     * depth is fixed at two levels and lock/metadata/checkpoint side-cars are excluded,
-     * so this is a bounded directory walk rather than a recursive unbounded scan.
-     */
-    public synchronized long retainedLogBytes() {
+    /** Constant-time pressure sample. Fail closed until the next successful inventory. */
+    public long retainedLogBytes() {
         ensureOpen();
-        try (var paths = Files.walk(root, 2)) {
-            long bytes = 0;
-            for (Path path : paths.toList()) {
-                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                        && RETAINED_DATA_FILE.matcher(path.getFileName().toString()).matches()) {
-                    bytes = Math.addExact(bytes, Files.size(path));
+        return measurementFailed ? Long.MAX_VALUE : retained.get();
+    }
+
+    public long metadataBytes() {
+        return metadataBytes;
+    }
+
+    private Usage usage(Path directory) {
+        return usage.computeIfAbsent(directory, ignored -> new Usage());
+    }
+
+    // No filesystem operation holds this monitor. A concurrent mutation invalidates
+    // the scan even when the write was subsequently rolled back.
+    final class Usage {
+        private long bytes;
+        private long revision;
+        private int writers;
+
+        void failed() {
+            synchronized (measurementLock) {
+                failureEpoch.incrementAndGet();
+                measurementFailed = true;
+            }
+        }
+
+        synchronized void begin() {
+            writers++;
+            revision++;
+        }
+
+        synchronized void end(long delta) {
+            writers--;
+            revision++;
+            bytes += delta;
+            retained.addAndGet(delta);
+        }
+
+        long scan(Path directory) throws IOException {
+            return scan(directory, false);
+        }
+
+        // QueueLog owns the single writer lock during recovery / rollback. Its
+        // post-operation measurement supersedes any overlapping periodic sample.
+        long scan(Path directory, boolean authoritative) throws IOException {
+            long version;
+            synchronized (this) {
+                version = revision;
+            }
+            if (Files.isSymbolicLink(directory)) throw new IOException("linked queue directory " + directory);
+            long data = 0;
+            long metadata = 0;
+            try (var files = Files.newDirectoryStream(directory)) {
+                for (Path file : files) {
+                    java.nio.file.attribute.BasicFileAttributes attrs;
+                    try {
+                        attrs = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class,
+                                LinkOption.NOFOLLOW_LINKS);
+                    } catch (java.nio.file.NoSuchFileException replaced) {
+                        // Checkpoint temps are routinely renamed during a live inventory.
+                        if (!RETAINED_DATA_FILE.matcher(file.getFileName().toString()).matches()) continue;
+                        synchronized (this) {
+                            if (writers != 0 || revision != version) return metadata;
+                        }
+                        throw replaced;
+                    }
+                    if (attrs.isSymbolicLink()) throw new IOException("linked queue file " + file);
+                    if (!attrs.isRegularFile()) continue;
+                    if (RETAINED_DATA_FILE.matcher(file.getFileName().toString()).matches()) {
+                        data += attrs.size();
+                    } else {
+                        metadata += attrs.size();
+                    }
+                }
+            } catch (java.nio.file.NoSuchFileException vanished) {
+                if (Files.exists(directory)) throw vanished;
+                data = 0;
+            }
+            synchronized (this) {
+                if (writers == 0 && (authoritative || revision == version)) {
+                    retained.addAndGet(data - bytes);
+                    bytes = data;
+                    revision++;
                 }
             }
-            return bytes;
-        } catch (IOException | UncheckedIOException failure) {
-            throw new IllegalStateException("cannot measure retained durable log bytes under " + root,
-                    failure);
+            return metadata;
+        }
+    }
+
+    /** Reconcile one queue at a time without taking the broker or store lock. */
+    public void reconcile() throws IOException {
+        long metadata = 0;
+        long epoch;
+        synchronized (measurementLock) {
+            epoch = failureEpoch.get();
+        }
+        try (var directories = Files.newDirectoryStream(root)) {
+            for (Path directory : directories) {
+                if (QUEUE_DIRECTORY.matcher(directory.getFileName().toString()).matches()) {
+                    metadata += usage(directory).scan(directory);
+                }
+            }
+            metadataBytes = metadata;
+            // A mutation failure that happened while this inventory was scanning may
+            // belong to a directory already visited; only an epoch unchanged from the
+            // start guarantees the scan observed (or supersedes) every failure.
+            synchronized (measurementLock) {
+                if (epoch == failureEpoch.get()) {
+                    measurementFailed = false;
+                }
+            }
+        } catch (IOException | RuntimeException failure) {
+            synchronized (measurementLock) {
+                failureEpoch.incrementAndGet();
+                measurementFailed = true;
+            }
+            throw failure;
+        }
+    }
+
+    private void refreshDirectory(Path directory) {
+        try {
+            usage(directory).scan(directory, true);
+        } catch (IOException | RuntimeException failure) {
+            synchronized (measurementLock) {
+                failureEpoch.incrementAndGet();
+                measurementFailed = true;
+            }
         }
     }
 
@@ -100,10 +224,20 @@ public final class LogStore implements AutoCloseable {
             queues.remove(queueName, existing);
         }
         Path directory = queueDirectory(queueName);
+        if (Files.isSymbolicLink(directory)) throw new IOException("linked queue directory " + directory);
         Files.createDirectories(directory);
         while (true) {
             try {
-                QueueLog log = new QueueLog(directory, config);
+                QueueLog log;
+                Usage current = usage(directory);
+                current.begin();
+                try {
+                    log = new QueueLog(directory, config);
+                } finally {
+                    current.end(0);
+                    refreshDirectory(directory);
+                }
+                log.attachUsage(current);
                 queues.put(queueName, log);
                 return log;
             } catch (QueueLog.PendingDeletionException pending) {
@@ -130,6 +264,7 @@ public final class LogStore implements AutoCloseable {
         if (Files.exists(directory) && !Files.isDirectory(directory)) {
             throw new IOException("durable queue path is not a directory: " + directory);
         }
+        if (Files.isSymbolicLink(directory)) throw new IOException("linked queue directory " + directory);
         Files.createDirectories(directory);
         if (Files.exists(directory.resolve(DELETION_MARKER), LinkOption.NOFOLLOW_LINKS)) {
             deleteGenerationAt(directory, false);
@@ -159,6 +294,7 @@ public final class LogStore implements AutoCloseable {
         ensureOpen();
         Objects.requireNonNull(queueName, "queueName");
         Path directory = queueDirectory(queueName);
+        if (Files.isSymbolicLink(directory)) throw new IOException("linked queue directory " + directory);
         QueueDefinition definition = QueueMetadataFile.read(directory)
                 .orElseThrow(() -> new IOException("durable queue metadata is missing for '" + queueName + "'"));
         if (!definition.name().equals(queueName)) {
@@ -177,6 +313,7 @@ public final class LogStore implements AutoCloseable {
         ensureOpen();
         Objects.requireNonNull(queueName, "queueName");
         Path directory = queueDirectory(queueName);
+        if (Files.isSymbolicLink(directory)) throw new IOException("linked queue directory " + directory);
         QueueDefinition definition = QueueMetadataFile.read(directory)
                 .orElseThrow(() -> new IOException("durable queue metadata is missing for '" + queueName + "'"));
         if (!definition.name().equals(queueName)) {
@@ -194,12 +331,20 @@ public final class LogStore implements AutoCloseable {
      */
     public synchronized List<QueueDefinition> durableQueueDefinitions() throws IOException {
         ensureOpen();
-        List<Path> directories;
+        List<Path> candidates;
         try (var paths = Files.list(root)) {
-            directories = paths.filter(Files::isDirectory)
-                    .filter(path -> QUEUE_DIRECTORY.matcher(path.getFileName().toString()).matches())
+            candidates = paths.filter(path -> QUEUE_DIRECTORY.matcher(path.getFileName().toString()).matches())
                     .sorted()
                     .toList();
+        }
+        List<Path> directories = new java.util.ArrayList<>();
+        for (Path candidate : candidates) {
+            if (Files.isSymbolicLink(candidate)) {
+                throw new CorruptedLogException("linked queue directory " + candidate);
+            }
+            if (Files.isDirectory(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                directories.add(candidate);
+            }
         }
         List<QueueDefinition> definitions = new java.util.ArrayList<>();
         for (Path directory : directories) {
@@ -265,6 +410,11 @@ public final class LogStore implements AutoCloseable {
         Path directory = queueDirectory(queueName);
         QueueLog existing = queues.get(queueName);
         if (existing != null) {
+            if (Files.isSymbolicLink(directory)) {
+                // The cached generation's path was replaced by a link. Never write the
+                // tombstone through it; QueueLog additionally verifies lock ownership.
+                throw new IOException("linked queue directory " + directory);
+            }
             if (!Files.isDirectory(directory)) {
                 queues.remove(queueName);
                 existing.close();
@@ -273,7 +423,34 @@ public final class LogStore implements AutoCloseable {
             // QueueLog verifies that this cached object is still the writer-lock owner
             // and writes the tombstone inside the same monitor. A stale cached log that
             // was closed directly must not write into a directory now owned by another store.
-            if (!existing.prepareForDeletion()) {
+            boolean prepared;
+            try {
+                prepared = existing.prepareForDeletion(deletionSync);
+            } catch (IOException | RuntimeException failure) {
+                // prepareForDeletion creates the tombstone before forcing it. A force
+                // failure can therefore leave the marker behind even though the call
+                // throws. Report that outcome as tombstoned so no caller can keep using
+                // the generation and startup recovery cannot delete data that is still
+                // being accepted and confirmed as live.
+                boolean markerExists;
+                try {
+                    markerExists = hasDeletionMarker(directory);
+                } catch (IOException | RuntimeException inspectionFailure) {
+                    failure.addSuppressed(inspectionFailure);
+                    markerExists = false;
+                }
+                if (!markerExists) {
+                    throw failure;
+                }
+                queues.remove(queueName, existing);
+                try {
+                    existing.close();
+                } catch (IOException | RuntimeException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+                throw new DeletionTombstonedException(failure);
+            }
+            if (!prepared) {
                 queues.remove(queueName);
                 existing.close();
             } else {
@@ -290,6 +467,7 @@ public final class LogStore implements AutoCloseable {
                 return;
             }
         }
+        if (Files.isSymbolicLink(directory)) throw new IOException("linked queue directory " + directory);
         if (!Files.isDirectory(directory)) {
             return;
         }
@@ -310,12 +488,24 @@ public final class LogStore implements AutoCloseable {
     }
 
     private void deleteGenerationAt(Path directory, boolean createMarkerIfMissing) throws IOException {
+        if (Files.isSymbolicLink(directory)) throw new IOException("linked queue directory " + directory);
+        Usage current = usage(directory);
+        current.begin();
+        try {
+            deleteFiles(directory, createMarkerIfMissing);
+        } finally {
+            current.end(0);
+            refreshDirectory(directory);
+        }
+    }
+
+    private void deleteFiles(Path directory, boolean createMarkerIfMissing) throws IOException {
         if (!Files.isDirectory(directory)) {
             return;
         }
         Path lockFile = directory.resolve(".lock");
         Path marker = directory.resolve(DELETION_MARKER);
-        try (FileChannel channel = FileChannel.open(lockFile,
+        try (FileChannel channel = StorageFiles.open(lockFile,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
             FileLock deletionLock;
             try {
@@ -334,8 +524,12 @@ public final class LogStore implements AutoCloseable {
                         // marker (possibly creating a fresh generation). Do not touch it.
                         return;
                     }
-                    writeDeletionMarker(directory);
                 }
+                // Force (creating it first when absent) the tombstone file and its queue
+                // directory entry before any old data file can be unlinked. Re-forcing an
+                // already present marker makes a retry after an earlier force failure
+                // idempotent and completes the durability barrier it could not finish.
+                writeDeletionMarker(directory, deletionSync);
                 List<Path> paths;
                 try {
                     try (var walk = Files.walk(directory)) {
@@ -362,26 +556,58 @@ public final class LogStore implements AutoCloseable {
                 if (failure != null) {
                     throw failure;
                 }
-                Files.deleteIfExists(marker);
+                // The old data files are gone. Their directory removals must be durable
+                // before the tombstone that authorizes them may be removed; a force
+                // failure leaves the marker in place and makes the delete retryable.
+                deletionSync.forceDirectory(directory);
+                fileDeleter.deleteIfExists(marker);
+                try {
+                    // Removing the marker is itself a directory update. A failure here is
+                    // propagated instead of being reported as a completed deletion.
+                    deletionSync.forceDirectory(directory);
+                } catch (IOException finalSyncFailure) {
+                    // The unlink was not made durable and a crash could resurrect the
+                    // marker. We still hold the directory deletion lock, so no new
+                    // generation can have been opened; restore the tombstone before
+                    // releasing it so the uncertain state is explicit and retryable.
+                    try {
+                        writeDeletionMarker(directory, deletionSync);
+                    } catch (IOException restoreFailure) {
+                        finalSyncFailure.addSuppressed(restoreFailure);
+                    }
+                    throw finalSyncFailure;
+                }
             } finally {
                 deletionLock.release();
             }
         }
     }
 
-    /** Caller holds either the queue writer lock or the directory deletion lock. */
+    /**
+     * Caller holds either the queue writer lock or the directory deletion lock. Forces
+     * the marker file and then its queue directory entry; every failure propagates.
+     */
     static void writeDeletionMarker(Path directory) throws IOException {
+        writeDeletionMarker(directory, DEFAULT_DELETION_SYNC);
+    }
+
+    /**
+     * Idempotently writes and forces the regular tombstone file, then forces the queue
+     * directory entry. Opening an existing marker re-forces both the file and the
+     * directory, so retries complete an interrupted barrier even when the marker file
+     * itself already exists. A force failure is never swallowed: no destructive step may
+     * follow a marker or directory force that did not succeed.
+     */
+    static void writeDeletionMarker(Path directory, DeletionSync deletionSync) throws IOException {
+        Objects.requireNonNull(directory, "directory");
+        Objects.requireNonNull(deletionSync, "deletionSync");
         Path marker = directory.resolve(DELETION_MARKER);
         try (FileChannel markerChannel = FileChannel.open(marker,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-            try {
-                markerChannel.force(true);
-            } catch (IOException forceFailure) {
-                if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
-                    throw forceFailure;
-                }
-            }
+            deletionSync.forceMarker(markerChannel);
         }
+        // The marker's directory entry must be durable before any data file is unlinked.
+        deletionSync.forceDirectory(directory);
     }
 
     /**
@@ -433,6 +659,30 @@ public final class LogStore implements AutoCloseable {
     interface FileDeleter {
         boolean deleteIfExists(Path path) throws IOException;
     }
+
+    /**
+     * Package-private durability seam for the deletion barrier. Production force operations
+     * use the real file channel and directory fsync; tests substitute a deterministic
+     * implementation to inject force failures and observe ordering without adding
+     * configuration to the production constructors.
+     */
+    interface DeletionSync {
+        void forceMarker(FileChannel marker) throws IOException;
+
+        void forceDirectory(Path directory) throws IOException;
+    }
+
+    static final DeletionSync DEFAULT_DELETION_SYNC = new DeletionSync() {
+        @Override
+        public void forceMarker(FileChannel marker) throws IOException {
+            marker.force(true);
+        }
+
+        @Override
+        public void forceDirectory(Path directory) throws IOException {
+            AckCheckpointFile.forceDirectory(directory);
+        }
+    };
 
     /**
      * A delete attempt has written its tombstone, so the old generation must never be

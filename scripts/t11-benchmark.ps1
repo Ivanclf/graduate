@@ -40,7 +40,7 @@ $RabbitPassword = "t11pass"
 $Systems = @("mq", "rabbitmq", "kafka")
 $RawColumns = @(
     "run_id", "sequence", "round", "message_size_bytes", "system", "queue_or_topic",
-    "messages_requested", "producer_exit_code", "producer_wall_ms",
+    "messages_requested", "producer_exit_code", "producer_wall_ms", "tool_wall_ms",
     "throughput_msg_s", "throughput_mib_s",
     "p50_ms", "p75_ms", "p95_ms", "p99_ms", "p999_ms", "max_latency_ms", "avg_latency_ms",
     "kafka_records_per_request_avg", "kafka_record_queue_time_avg_ms",
@@ -62,8 +62,8 @@ if ([string]::IsNullOrWhiteSpace($DockerCli)) {
 $parsedSizes = New-Object System.Collections.Generic.List[int]
 foreach ($token in @($MessageSizes -split "[,\s]+" | Where-Object { $_.Length -gt 0 })) {
     $parsedValue = 0
-    if (-not [int]::TryParse($token, [ref]$parsedValue) -or $parsedValue -lt 12 -or $parsedValue -gt 16777216) {
-        throw "MessageSizes must be a comma-separated list of body byte sizes in [12,16777216]: $MessageSizes"
+    if (-not [int]::TryParse($token, [ref]$parsedValue) -or $parsedValue -lt 256 -or $parsedValue -gt 1000000) {
+        throw "MessageSizes must be a comma-separated list of body byte sizes in [256,1000000] (the range supported by all three pinned systems with their default request/message limits): $MessageSizes"
     }
     if (-not $parsedSizes.Contains($parsedValue)) { $parsedSizes.Add($parsedValue) }
 }
@@ -72,24 +72,49 @@ $MessageSizes = [int[]]@($parsedSizes | Sort-Object)
 if (-not (Test-Path -LiteralPath $DockerCli -PathType Leaf)) {
     throw "Docker CLI not found: $DockerCli"
 }
+$runId = "t11-" + [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ", $Invariant) + "-" + ([Guid]::NewGuid().ToString("N")).Substring(0, 8)
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-    $stamp = [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss", $Invariant)
-    $OutputDirectory = Join-Path $projectRoot "experiments/T11-work/runs/t11-$stamp"
+    $OutputDirectory = Join-Path $projectRoot "experiments/T11-work/runs/$runId"
 }
 $resultDir = [IO.Path]::GetFullPath($OutputDirectory)
 if (-not $resultDir.StartsWith($projectRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw "OutputDirectory must be inside the project workspace: $resultDir"
 }
 if (Test-Path -LiteralPath $resultDir) {
-    $existing = @(Get-ChildItem -LiteralPath $resultDir -Force -ErrorAction Stop)
-    if ($existing.Count -gt 0) {
-        throw "OutputDirectory already contains files; refusing to overwrite evidence: $resultDir"
-    }
-} else {
-    [void][IO.Directory]::CreateDirectory($resultDir)
+    throw "OutputDirectory already exists; refusing to reuse or overwrite evidence: $resultDir"
+}
+# Check cleanliness before creating our own output directory/claim inside the workspace;
+# otherwise a custom non-ignored OutputDirectory would make the run fail its own check.
+$previousErrorPreference = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $dirtyTracked = ((& git -C $projectRoot status --porcelain --untracked-files=no) | Out-String).Trim()
+    $dirtyAll = ((& git -C $projectRoot status --porcelain --untracked-files=all) | Out-String).Trim()
+    $gitStatusExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $previousErrorPreference
+}
+if ($gitStatusExit -ne 0) {
+    throw "git status failed while checking working tree cleanliness"
+}
+if (($dirtyTracked.Length -gt 0 -or $dirtyAll.Length -gt 0) -and -not $AllowDirty) {
+    throw "working tree has non-ignored changes; commit them or pass -AllowDirty only for exploration. tracked=[$dirtyTracked] all=[$dirtyAll]"
+}
+[void][IO.Directory]::CreateDirectory($resultDir)
+$claimPath = Join-Path $resultDir ".run-claim"
+try {
+    $claimStream = [IO.File]::Open($claimPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+} catch [IO.IOException] {
+    throw "OutputDirectory was claimed concurrently by another T11 run: $resultDir"
+}
+try {
+    $claimBytes = [Text.UTF8Encoding]::new($false).GetBytes("run_id=$runId`n")
+    $claimStream.Write($claimBytes, 0, $claimBytes.Length)
+    $claimStream.Flush($true)
+} finally {
+    $claimStream.Dispose()
 }
 
-$runId = "t11-" + [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssZ", $Invariant) + "-" + ([Guid]::NewGuid().ToString("N")).Substring(0, 8)
 if ([string]::IsNullOrWhiteSpace($RunTag)) {
     $RunTag = ([Guid]::NewGuid().ToString("N")).Substring(0, 8)
 }
@@ -98,17 +123,25 @@ if ($RunTag.Length -lt 3 -or $RunTag.Length -gt 20) {
     throw "RunTag must be 3..20 lowercase letters/digits/hyphens"
 }
 $networkName = "t11net-$RunTag"
+$extractName = "t11-extract-$runId"
 $toolsDir = Join-Path $projectRoot "experiments/T11-tools"
 $logsDir = Join-Path $resultDir "logs"
 $probeDir = Join-Path $resultDir "probes"
+$probeClassesDir = Join-Path $resultDir "probe-classes"
 [void][IO.Directory]::CreateDirectory($toolsDir)
 [void][IO.Directory]::CreateDirectory($logsDir)
 [void][IO.Directory]::CreateDirectory($probeDir)
+[void][IO.Directory]::CreateDirectory($probeClassesDir)
 $logFile = Join-Path $resultDir "orchestrator.log"
 $utf8 = [Text.UTF8Encoding]::new($false)
 $script:ActiveBroker = $null
-$script:ActiveVolume = $null
-$script:NetworkCreated = $false
+$script:ActiveContainerId = $null
+$script:OwnedContainers = [ordered]@{}
+$script:OwnedVolumes = [ordered]@{}
+$script:OwnedNetworkId = $null
+$script:ProbeClassesContainerDir = $null
+$script:MqExecutedJarContainerPath = $null
+$script:CleanupFailures = [Collections.Generic.List[string]]::new()
 $script:RawWritten = $false
 $script:Sequence = 0
 $script:StartedUtc = [DateTime]::UtcNow
@@ -120,16 +153,38 @@ function Write-Utf8([string]$Path, [string]$Text) {
 function Invoke-NativeToUtf8Log {
     param([string]$FilePath, [string[]]$Arguments, [string]$LogPath)
     $old = $ErrorActionPreference
+    $oldEncoding = [Console]::OutputEncoding
     $ErrorActionPreference = "Continue"
     try {
+        # Native tools emit UTF-8 (including the Micro sign in PerfTest latency
+        # summaries). Without this, Windows PowerShell decodes via the console code
+        # page (for example cp936) and the summary parser can no longer find 'µs'.
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $lines = @(& $FilePath @Arguments 2>&1 | ForEach-Object { [string]$_ })
         $code = $LASTEXITCODE
     } finally {
+        [Console]::OutputEncoding = $oldEncoding
         $ErrorActionPreference = $old
     }
     $text = if ($lines.Count -gt 0) { ($lines -join "`n") + "`n" } else { "" }
     [IO.File]::WriteAllText($LogPath, $text, $utf8)
     return $code
+}
+
+function Invoke-NativeCaptured {
+    param([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string[]]$ArgumentList)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = ((& $FilePath @ArgumentList 2>$null | Out-String).Trim())
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            throw "native command failed with exit $code`: $FilePath $($ArgumentList -join ' ')"
+        }
+        return $output
+    } finally {
+        $ErrorActionPreference = $previous
+    }
 }
 
 function ConvertTo-NativeArgument([string]$Value) {
@@ -153,7 +208,9 @@ function ConvertTo-NativeArgument([string]$Value) {
             [void]$builder.Append($character)
         }
     }
-    if ($backslashes -gt 0) { [void]$builder.Append([char]92, $backslashes) }
+    # Backslashes immediately before the closing quote must be doubled so Windows argv
+    # parsing does not treat them as escaping the terminator.
+    if ($backslashes -gt 0) { [void]$builder.Append([char]92, (2 * $backslashes)) }
     [void]$builder.Append('"')
     return $builder.ToString()
 }
@@ -173,7 +230,12 @@ function Write-Log([string]$Message) {
     [Console]::WriteLine($line)
 }
 
-function Invoke-DockerText {
+function Add-CleanupFailure([string]$Message) {
+    [void]$script:CleanupFailures.Add($Message)
+    Write-Log $Message
+}
+
+function Invoke-DockerRaw {
     param([Parameter(Mandatory=$true)][string[]]$Arguments)
     $old = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -183,15 +245,69 @@ function Invoke-DockerText {
     } finally {
         $ErrorActionPreference = $old
     }
-    if ($code -ne 0) {
-        $rendered = ($output | Out-String).Trim()
-        throw "docker $($Arguments -join ' ') exited $code`n$rendered"
+    return @{ ExitCode = $code; Output = (($output | Out-String).Trim()) }
+}
+
+function Invoke-DockerText {
+    param([Parameter(Mandatory=$true)][string[]]$Arguments)
+    $result = Invoke-DockerRaw $Arguments
+    if ($result.ExitCode -ne 0) {
+        throw "docker $($Arguments -join ' ') exited $($result.ExitCode)`n$($result.Output)"
     }
-    return (($output | Out-String).Trim())
+    return $result.Output
+}
+
+function Test-DockerResourceExists {
+    param([ValidateSet("container", "volume", "network")][string]$Kind, [string]$Name)
+    $result = Invoke-DockerRaw @($Kind, "inspect", $Name)
+    if ($result.ExitCode -eq 0) { return $true }
+    if ($result.Output -match "(?i)(no such (container|volume|network|object)|(container|volume|network) .* not found)") {
+        return $false
+    }
+    throw "docker $Kind inspect $Name failed while checking for a name conflict (exit $($result.ExitCode)): $($result.Output)"
+}
+
+function Get-T11OwnerFromLabelsJson([string]$Json) {
+    if ([string]::IsNullOrWhiteSpace($Json)) { return "" }
+    $trimmed = $Json.Trim()
+    if ($trimmed -eq "null") { return "" }
+    try {
+        $labels = $trimmed | ConvertFrom-Json
+    } catch {
+        return ""
+    }
+    if ($null -eq $labels) { return "" }
+    $property = $labels.PSObject.Properties["t11.owner"]
+    if ($null -eq $property -or $null -eq $property.Value) { return "" }
+    return [string]$property.Value
+}
+
+function Get-T11OwnerLabel([ValidateSet("container", "volume", "network")][string]$Kind, [string]$Reference) {
+    $format = if ($Kind -eq "container") { "{{json .Config.Labels}}" } else { "{{json .Labels}}" }
+    $json = Invoke-DockerText @($Kind, "inspect", "--format", $format, $Reference)
+    return Get-T11OwnerFromLabelsJson $json
 }
 
 function Get-Sha256([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Enter-T11Lock {
+    $lockDirectory = Join-Path $projectRoot "experiments"
+    [void][IO.Directory]::CreateDirectory($lockDirectory)
+    $lockPath = Join-Path $lockDirectory ".mq-build.lock"
+    $deadline = [DateTime]::UtcNow.AddMinutes(10)
+    while ($true) {
+        try {
+            return [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate,
+                [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        } catch [IO.IOException] {
+            if ([DateTime]::UtcNow -ge $deadline) {
+                throw "timed out waiting for the shared MQ tool/build lock: $lockPath"
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
 }
 
 function Format-Double([double]$Value, [string]$Format = "F6") {
@@ -252,20 +368,21 @@ function Get-BrokerMemory([string]$ContainerName) {
 }
 
 function Wait-ContainerLog {
-    param([string]$Name, [string]$Pattern, [int]$TimeoutSeconds = 120)
+    param([string]$ContainerRef, [string]$Pattern, [int]$TimeoutSeconds = 120, [string]$DisplayName = "")
+    $label = if ([string]::IsNullOrEmpty($DisplayName)) { $ContainerRef } else { $DisplayName }
     $stopwatch = [Diagnostics.Stopwatch]::StartNew()
     while ($stopwatch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         $old = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        try { $text = (& $DockerCli logs $Name 2>&1 | Out-String) } finally { $ErrorActionPreference = $old }
+        try { $text = (& $DockerCli logs $ContainerRef 2>&1 | Out-String) } finally { $ErrorActionPreference = $old }
         if ($text -match $Pattern) {
-            Write-Log "broker ready $Name after $([Math]::Round($stopwatch.Elapsed.TotalSeconds, 3)) s (pattern $Pattern)"
+            Write-Log "broker ready $label after $([Math]::Round($stopwatch.Elapsed.TotalSeconds, 3)) s (pattern $Pattern)"
             return
         }
         Start-Sleep -Milliseconds 100
     }
-    $state = Invoke-DockerText @("inspect", "--format", "{{.State.Status}} exit={{.State.ExitCode}}", $Name)
-    throw "timed out waiting for $Name log pattern '$Pattern'; state $state"
+    $state = Invoke-DockerText @("inspect", "--format", "{{.State.Status}} exit={{.State.ExitCode}}", $ContainerRef)
+    throw "timed out waiting for $label log pattern '$Pattern'; state $state"
 }
 
 function Get-ProcessOutputAsync($Process) {
@@ -358,13 +475,18 @@ function Parse-ProbeOutput([string]$Text, [int]$Expected) {
 }
 
 function Get-AmqpProbeClasspath {
-    return "/work/experiments/T11-tools/amqp-client-5.26.0.jar:/work/experiments/T11-tools/slf4j-api-2.0.17.jar:/work/experiments/T11-tools/probe-classes"
+    if (-not $script:ProbeClassesContainerDir) {
+        throw "probe classes directory has not been prepared for run $runId"
+    }
+    return "/work/experiments/T11-tools/amqp-client-5.26.0.jar:/work/experiments/T11-tools/slf4j-api-2.0.17.jar:$script:ProbeClassesContainerDir"
 }
 
 function Invoke-AmqpProbeSync {
     param([string]$HostName, [string]$User, [string]$Password, [string]$Queue, [int]$Expected, [string]$LogPath)
     $cp = Get-AmqpProbeClasspath
-    $probeArgs = @("run", "--rm", "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
+    $probeName = "t11-preprobe-$runId-" + ([Guid]::NewGuid().ToString("N")).Substring(0, 8)
+    $probeArgs = @("run", "--rm", "--name", $probeName, "--label", "t11.owner=$runId",
+        "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
         "-v", "${rootForward}:/work", $KafkaDigest, "-cp", $cp, "AmqpRecoveryProbe",
         $HostName, "5672", $User, $Password, $Queue, [string]$Expected, "10000", "-")
     $code = Invoke-NativeToUtf8Log $DockerCli $probeArgs $LogPath
@@ -376,17 +498,26 @@ function Invoke-AmqpProbeSync {
 function Start-AmqpRecoveryProbe {
     param([string]$HostName, [string]$User, [string]$Password, [string]$Queue, [int]$Expected, [string]$SentinelHost, [string]$SentinelContainer)
     if (Test-Path -LiteralPath $SentinelHost) { Remove-Item -LiteralPath $SentinelHost -Force }
+    $probeName = "t11-probe-$runId-" + ([Guid]::NewGuid().ToString("N")).Substring(0, 8)
     $cp = Get-AmqpProbeClasspath
-    $probeArgs = @("run", "--rm", "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
+    $probeArgs = @("run", "--rm", "--name", $probeName, "--label", "t11.owner=$runId",
+        "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
         "-v", "${rootForward}:/work", $KafkaDigest, "-cp", $cp, "AmqpRecoveryProbe",
         $HostName, "5672", $User, $Password, $Queue, [string]$Expected, [string]($TimeoutSeconds * 1000), $SentinelContainer)
-    return Start-DockerAttachedProcess $probeArgs
+    $started = Start-DockerAttachedProcess $probeArgs
+    $started["ContainerName"] = $probeName
+    return $started
 }
 
 function Invoke-KafkaProbeSync {
     param([string]$Bootstrap, [string]$Topic, [long]$Expected, [string]$LogPath)
-    $cp = "/opt/kafka/libs/*:/work/experiments/T11-tools/probe-classes"
-    $probeArgs = @("run", "--rm", "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
+    if (-not $script:ProbeClassesContainerDir) {
+        throw "probe classes directory has not been prepared for run $runId"
+    }
+    $cp = "/opt/kafka/libs/*:$script:ProbeClassesContainerDir"
+    $probeName = "t11-preprobe-$runId-" + ([Guid]::NewGuid().ToString("N")).Substring(0, 8)
+    $probeArgs = @("run", "--rm", "--name", $probeName, "--label", "t11.owner=$runId",
+        "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
         "-v", "${rootForward}:/work", $KafkaDigest, "-cp", $cp, "KafkaRecoveryProbe",
         $Bootstrap, $Topic, [string]$Expected, "10000", "-")
     $code = Invoke-NativeToUtf8Log $DockerCli $probeArgs $LogPath
@@ -398,11 +529,18 @@ function Invoke-KafkaProbeSync {
 function Start-KafkaRecoveryProbe {
     param([string]$Bootstrap, [string]$Topic, [long]$Expected, [string]$SentinelHost, [string]$SentinelContainer)
     if (Test-Path -LiteralPath $SentinelHost) { Remove-Item -LiteralPath $SentinelHost -Force }
-    $cp = "/opt/kafka/libs/*:/work/experiments/T11-tools/probe-classes"
-    $probeArgs = @("run", "--rm", "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
+    if (-not $script:ProbeClassesContainerDir) {
+        throw "probe classes directory has not been prepared for run $runId"
+    }
+    $probeName = "t11-probe-$runId-" + ([Guid]::NewGuid().ToString("N")).Substring(0, 8)
+    $cp = "/opt/kafka/libs/*:$script:ProbeClassesContainerDir"
+    $probeArgs = @("run", "--rm", "--name", $probeName, "--label", "t11.owner=$runId",
+        "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
         "-v", "${rootForward}:/work", $KafkaDigest, "-cp", $cp, "KafkaRecoveryProbe",
         $Bootstrap, $Topic, [string]$Expected, [string]($TimeoutSeconds * 1000), $SentinelContainer)
-    return Start-DockerAttachedProcess $probeArgs
+    $started = Start-DockerAttachedProcess $probeArgs
+    $started["ContainerName"] = $probeName
+    return $started
 }
 
 function Wait-ProbeStarted($Process, $Tasks, [string]$SentinelHost, [string]$ProbeLabel) {
@@ -440,6 +578,7 @@ function Wait-ProbeReadyFile($Process, [string]$SentinelHost, [Diagnostics.Stopw
 function Complete-ProbeProcess($Process, $Tasks, [string]$StdoutPath, [string]$StderrPath) {
     if (-not $Process.WaitForExit($TimeoutSeconds * 1000)) {
         try { $Process.Kill() } catch {}
+        try { [void]$Process.WaitForExit(5000) } catch {}
         throw "probe process exceeded ${TimeoutSeconds}s"
     }
     $out = $Tasks.Out.GetAwaiter().GetResult()
@@ -450,6 +589,80 @@ function Complete-ProbeProcess($Process, $Tasks, [string]$StdoutPath, [string]$S
     return $out
 }
 
+function Get-T11ContainerIdentityAndOwner([string]$Reference) {
+    $inspect = Invoke-DockerRaw @("container", "inspect", "--format", "{{.Id}}|{{json .Config.Labels}}", $Reference)
+    if ($inspect.ExitCode -ne 0) {
+        if ($inspect.Output -match "(?i)(no such (container|object)|container .* not found)") { return $null }
+        throw "cannot inspect container ${Reference} (exit $($inspect.ExitCode)): $($inspect.Output)"
+    }
+    $line = @($inspect.Output -split "`r?`n")[0].Trim()
+    $separator = $line.IndexOf("|")
+    if ($separator -le 0) {
+        throw "container inspect for ${Reference} returned malformed identity '$line'"
+    }
+    $containerId = $line.Substring(0, $separator)
+    if ($containerId -notmatch "^[0-9a-f]{64}$") {
+        throw "container ${Reference} returned invalid container ID '$containerId'"
+    }
+    $labels = $line.Substring($separator + 1)
+    return @{ Id = $containerId; Owner = (Get-T11OwnerFromLabelsJson $labels) }
+}
+
+function Register-T11RecoveryProbe($Probe) {
+    $probeName = [string]$Probe.ContainerName
+    $identity = Get-T11ContainerIdentityAndOwner $probeName
+    if ($null -eq $identity) {
+        throw "recovery probe ${probeName} vanished before its ownership could be recorded"
+    }
+    if ($identity.Owner -ne $runId) {
+        throw "recovery probe ${probeName} has t11.owner='$($identity.Owner)', expected '$runId'"
+    }
+    $Probe["Id"] = $identity.Id
+    $script:OwnedContainers[$identity.Id] = @{
+        Id = $identity.Id; Name = $probeName; Role = "probe"; Owner = $runId
+    }
+}
+
+function Stop-T11RecoveryProbe($Probe) {
+    if ($null -eq $Probe) { return }
+    try {
+        if (-not $Probe.Process.HasExited) {
+            try { $Probe.Process.Kill() } catch {}
+            [void]$Probe.Process.WaitForExit(5000)
+        }
+    } catch {}
+    $probeName = [string]$Probe.ContainerName
+    if ([string]::IsNullOrEmpty($probeName)) { return }
+    $identity = Get-T11ContainerIdentityAndOwner $probeName
+    if ($null -eq $identity) {
+        foreach ($entry in @($script:OwnedContainers.Values)) {
+            if ($entry.Name -eq $probeName) {
+                [void]$script:OwnedContainers.Remove($entry.Id)
+            }
+        }
+        return
+    }
+    $probeId = $identity.Id
+    if ($identity.Owner -ne $runId) {
+        throw "cleanup REFUSED for recovery probe ${probeName} (${probeId}): t11.owner='$($identity.Owner)' != run '$runId'"
+    }
+    $Probe["Id"] = $probeId
+    if (-not $script:OwnedContainers.Contains($probeId)) {
+        $script:OwnedContainers[$probeId] = @{
+            Id = $probeId; Name = $probeName; Role = "probe"; Owner = $runId
+        }
+    }
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $remove = Invoke-DockerRaw @("rm", "-f", $probeId)
+        if ($remove.ExitCode -eq 0 -or $remove.Output -match "(?i)(no such (container|object)|container .* not found)") {
+            [void]$script:OwnedContainers.Remove($probeId)
+            return
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "could not remove recovery probe ${probeName} (${probeId}): $($remove.Output)"
+}
+
 function Get-LogTailSafe([string]$ContainerName, [int]$Lines = 80) {
     try {
         $old = $ErrorActionPreference
@@ -458,41 +671,202 @@ function Get-LogTailSafe([string]$ContainerName, [int]$Lines = 80) {
     } catch { return "<no container logs: $($_.Exception.Message)>" }
 }
 
+function Assert-T11NameUnused([string]$Kind, [string]$Name) {
+    if (Test-DockerResourceExists $Kind $Name) {
+        throw "refusing to reuse pre-existing Docker $Kind '$Name' for run $runId; choose a fresh -RunTag (nothing was removed)"
+    }
+}
+
+function Assert-T11CreatePreconditions {
+    Assert-T11NameUnused "network" $networkName
+    Assert-T11NameUnused "container" $extractName
+    for ($roundNumber = 1; $roundNumber -le $Rounds; $roundNumber++) {
+        foreach ($size in $MessageSizes) {
+            foreach ($system in $Systems) {
+                $plannedName = "t11-$RunTag-$system-s$size-r$roundNumber"
+                Assert-T11NameUnused "container" $plannedName
+                Assert-T11NameUnused "volume" "$plannedName-data"
+            }
+        }
+    }
+}
+
+function New-T11OwnedVolume([string]$VolumeName) {
+    Assert-T11NameUnused "volume" $VolumeName
+    [void](Invoke-DockerText @("volume", "create", "--label", "t11.owner=$runId", $VolumeName))
+    $owner = Get-T11OwnerLabel "volume" $VolumeName
+    if ($owner -ne $runId) {
+        throw "Docker volume '$VolumeName' does not carry t11.owner=$runId after creation (got '$owner'); refusing to record it for cleanup"
+    }
+    $script:OwnedVolumes[$VolumeName] = $owner
+}
+
+function New-T11OwnedContainer([string]$Name, [string[]]$CreateArgs, [string]$Role) {
+    Assert-T11NameUnused "container" $Name
+    $raw = Invoke-DockerText $CreateArgs
+    $containerId = $null
+    $idMatch = [regex]::Match($raw, "(?m)^([0-9a-f]{64})\s*$")
+    if ($idMatch.Success) {
+        $containerId = $idMatch.Groups[1].Value
+    } else {
+        $listed = (Invoke-DockerText @("container", "inspect", "--format", "{{.Id}}", $Name)).Trim()
+        if ($listed -match "^[0-9a-f]{64}$") { $containerId = $listed }
+    }
+    if (-not $containerId) {
+        throw "docker create for container '$Name' did not return a verifiable container ID; refusing to record or clean up by name"
+    }
+    $inspectedName = (Invoke-DockerText @("container", "inspect", "--format", "{{.Name}}", $containerId)).Trim().TrimStart([char[]]@("/"))
+    if ($inspectedName -ne $Name) {
+        throw "docker create returned container $containerId named '$inspectedName', expected '$Name'; refusing to record it"
+    }
+    $owner = Get-T11OwnerLabel "container" $containerId
+    if ($owner -ne $runId) {
+        throw "created container $containerId ('$Name') has t11.owner='$owner', expected '$runId'; leaving it untouched and not recording it for cleanup"
+    }
+    $script:OwnedContainers[$containerId] = @{ Id = $containerId; Name = $Name; Role = $Role; Owner = $runId }
+    return $containerId
+}
+
+function New-T11OwnedNetwork {
+    Assert-T11NameUnused "network" $networkName
+    $raw = Invoke-DockerText @("network", "create", "--label", "t11.owner=$runId", $networkName)
+    $networkId = $null
+    $idMatch = [regex]::Match($raw, "(?m)^([0-9a-f]{64})\s*$")
+    if ($idMatch.Success) {
+        $networkId = $idMatch.Groups[1].Value
+    } else {
+        $listed = (Invoke-DockerText @("network", "inspect", "--format", "{{.Id}}", $networkName)).Trim()
+        if ($listed -match "^[0-9a-f]{64}$") { $networkId = $listed }
+    }
+    if (-not $networkId) {
+        throw "docker network create for '$networkName' did not return a verifiable network ID; refusing to record or clean up by name"
+    }
+    $inspectedName = (Invoke-DockerText @("network", "inspect", "--format", "{{.Name}}", $networkId)).Trim().TrimStart([char[]]@("/"))
+    if ($inspectedName -ne $networkName) {
+        throw "docker network create returned $networkId named '$inspectedName', expected '$networkName'; refusing to record it"
+    }
+    $owner = Get-T11OwnerLabel "network" $networkId
+    if ($owner -ne $runId) {
+        throw "created network $networkId ('$networkName') has t11.owner='$owner', expected '$runId'; leaving it untouched and not recording it for cleanup"
+    }
+    $script:OwnedNetworkId = $networkId
+}
+
+function Remove-T11OwnedContainer([string]$ContainerId) {
+    if ([string]::IsNullOrEmpty($ContainerId)) { return }
+    if (-not $script:OwnedContainers.Contains($ContainerId)) { return }
+    $entry = $script:OwnedContainers[$ContainerId]
+    $inspect = Invoke-DockerRaw @("container", "inspect", "--format", "{{json .Config.Labels}}", $ContainerId)
+    if ($inspect.ExitCode -ne 0) {
+        if ($inspect.Output -match "(?i)(no such (container|object)|container .* not found)") {
+            [void]$script:OwnedContainers.Remove($ContainerId)
+            Write-Log "cleanup: container $ContainerId ($($entry.Name)) already absent"
+        } else {
+            Add-CleanupFailure "cleanup failed for container $ContainerId ($($entry.Name)): inspect exit $($inspect.ExitCode): $($inspect.Output)"
+        }
+        return
+    }
+    $owner = Get-T11OwnerFromLabelsJson $inspect.Output
+    if ($owner -ne $runId) {
+        Add-CleanupFailure "cleanup REFUSED for container $ContainerId ($($entry.Name)): t11.owner='$owner' != run '$runId'"
+        return
+    }
+    $remove = Invoke-DockerRaw @("rm", "-f", $ContainerId)
+    if ($remove.ExitCode -eq 0 -or $remove.Output -match "(?i)(no such (container|object)|container .* not found)") {
+        [void]$script:OwnedContainers.Remove($ContainerId)
+        Write-Log "cleaned owned container $($entry.Name) ($ContainerId)"
+    } else {
+        Add-CleanupFailure "cleanup failed for container $ContainerId ($($entry.Name)): rm exit $($remove.ExitCode): $($remove.Output)"
+    }
+}
+
+function Remove-T11OwnedVolume([string]$VolumeName) {
+    if ([string]::IsNullOrEmpty($VolumeName)) { return }
+    if (-not $script:OwnedVolumes.Contains($VolumeName)) { return }
+    $inspect = Invoke-DockerRaw @("volume", "inspect", "--format", "{{json .Labels}}", $VolumeName)
+    if ($inspect.ExitCode -ne 0) {
+        if ($inspect.Output -match "(?i)(no such (volume|object)|volume .* not found)") {
+            [void]$script:OwnedVolumes.Remove($VolumeName)
+            Write-Log "cleanup: volume $VolumeName already absent"
+        } else {
+            Add-CleanupFailure "cleanup failed for volume ${VolumeName}: inspect exit $($inspect.ExitCode): $($inspect.Output)"
+        }
+        return
+    }
+    $owner = Get-T11OwnerFromLabelsJson $inspect.Output
+    if ($owner -ne $runId) {
+        Add-CleanupFailure "cleanup REFUSED for volume ${VolumeName}: t11.owner='$owner' != run '$runId'"
+        return
+    }
+    $remove = Invoke-DockerRaw @("volume", "rm", $VolumeName)
+    if ($remove.ExitCode -eq 0) {
+        [void]$script:OwnedVolumes.Remove($VolumeName)
+        Write-Log "cleaned owned volume $VolumeName"
+    } else {
+        Add-CleanupFailure "cleanup failed for volume ${VolumeName}: rm exit $($remove.ExitCode): $($remove.Output)"
+    }
+}
+
+function Remove-T11OwnedNetwork([string]$NetworkId) {
+    if ([string]::IsNullOrEmpty($NetworkId)) { return }
+    if ($script:OwnedNetworkId -ne $NetworkId) { return }
+    $inspect = Invoke-DockerRaw @("network", "inspect", "--format", "{{json .Labels}}", $NetworkId)
+    if ($inspect.ExitCode -ne 0) {
+        if ($inspect.Output -match "(?i)(no such (network|object)|network .* not found)") {
+            $script:OwnedNetworkId = $null
+            Write-Log "cleanup: network $NetworkId already absent"
+        } else {
+            Add-CleanupFailure "cleanup failed for network ${NetworkId}: inspect exit $($inspect.ExitCode): $($inspect.Output)"
+        }
+        return
+    }
+    $owner = Get-T11OwnerFromLabelsJson $inspect.Output
+    if ($owner -ne $runId) {
+        Add-CleanupFailure "cleanup REFUSED for network ${NetworkId}: t11.owner='$owner' != run '$runId'"
+        return
+    }
+    $remove = Invoke-DockerRaw @("network", "rm", $NetworkId)
+    if ($remove.ExitCode -eq 0) {
+        $script:OwnedNetworkId = $null
+        Write-Log "cleaned owned network $networkName ($NetworkId)"
+    } else {
+        Add-CleanupFailure "cleanup failed for network ${NetworkId}: rm exit $($remove.ExitCode): $($remove.Output)"
+    }
+}
+
 function New-T11Broker {
     param([string]$System, [string]$Name, [int]$MessageSize)
     $volume = "$Name-data"
+    $createArgs = $null
     if ($System -eq "mq") {
-        $startArgs = @("run", "-d", "--name", $Name, "--hostname", $Name, "--network", $networkName,
+        if (-not $script:MqExecutedJarContainerPath) {
+            throw "the immutable executed mq jar has not been archived for run $runId"
+        }
+        $createArgs = @("create", "--name", $Name, "--hostname", $Name, "--network", $networkName,
             "--user", "0:0", "--label", "t11.owner=$runId", "--entrypoint", "/opt/java/openjdk/bin/java",
             "-v", "${rootForward}:/work:ro", "-v", "${volume}:/data", $KafkaDigest,
-            "-Xms256m", "-Xmx1g", "-jar", "/work/mq/target/mq-0.0.1-SNAPSHOT.jar",
+            "-Xms256m", "-Xmx1g", "-jar", $script:MqExecutedJarContainerPath,
             "--mq.amqp.host=0.0.0.0", "--mq.amqp.port=5672",
             "--mq.amqp.storage-directory=/data/store",
             "--mq.amqp.memory-high-watermark-bytes=2147483648",
             "--mq.amqp.memory-low-watermark-bytes=1073741824",
             "--mq.amqp.storage-high-watermark-bytes=2147483648",
             "--mq.amqp.storage-low-watermark-bytes=1073741824")
-        [void](Invoke-DockerText @("volume", "create", "--label", "t11.owner=$runId", $volume))
-        [void](Invoke-DockerText $startArgs)
-        $script:ActiveBroker = $Name
-        $script:ActiveVolume = $volume
-        Wait-ContainerLog $Name "AMQP server listening on" 90
-        Start-Sleep -Milliseconds 500
+        $readyPattern = "AMQP server listening on"
+        $readyTimeout = 90
+        $settleMs = 500
     } elseif ($System -eq "rabbitmq") {
         $pluginsPath = Join-Path $projectRoot "scripts/t11/rabbitmq-enabled_plugins"
         if (-not (Test-Path -LiteralPath $pluginsPath -PathType Leaf)) { throw "missing $pluginsPath" }
         $pluginsForward = $pluginsPath.Replace("\", "/")
-        $startArgs = @("run", "-d", "--name", $Name, "--hostname", $Name, "--network", $networkName,
+        $createArgs = @("create", "--name", $Name, "--hostname", $Name, "--network", $networkName,
             "--label", "t11.owner=$runId",
             "-e", "RABBITMQ_DEFAULT_USER=$RabbitUser", "-e", "RABBITMQ_DEFAULT_PASS=$RabbitPassword",
             "-v", "${pluginsForward}:/etc/rabbitmq/enabled_plugins:ro",
             "-v", "${volume}:/var/lib/rabbitmq", $RabbitDigest)
-        [void](Invoke-DockerText @("volume", "create", "--label", "t11.owner=$runId", $volume))
-        [void](Invoke-DockerText $startArgs)
-        $script:ActiveBroker = $Name
-        $script:ActiveVolume = $volume
-        Wait-ContainerLog $Name "Server startup complete" 120
-        Start-Sleep -Milliseconds 700
+        $readyPattern = "Server startup complete"
+        $readyTimeout = 120
+        $settleMs = 700
     } elseif ($System -eq "kafka") {
         $envArgs = @(
             "-e", "KAFKA_NODE_ID=1", "-e", "KAFKA_PROCESS_ROLES=broker,controller",
@@ -508,50 +882,149 @@ function New-T11Broker {
             "-e", "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0",
             "-e", "KAFKA_NUM_PARTITIONS=1", "-e", "KAFKA_LOG_DIRS=/var/lib/kafka/data"
         )
-        [void](Invoke-DockerText @("volume", "create", "--label", "t11.owner=$runId", $volume))
-        $startArgs = @("run", "-d", "--name", $Name, "--hostname", $Name, "--network", $networkName,
+        $createArgs = @("create", "--name", $Name, "--hostname", $Name, "--network", $networkName,
             "--label", "t11.owner=$runId") + $envArgs + @("-v", "${volume}:/var/lib/kafka/data", $KafkaDigest)
-        [void](Invoke-DockerText $startArgs)
-        $script:ActiveBroker = $Name
-        $script:ActiveVolume = $volume
-        Wait-ContainerLog $Name "Kafka Server started" 120
-        Start-Sleep -Milliseconds 700
+        $readyPattern = "Kafka Server started"
+        $readyTimeout = 120
+        $settleMs = 700
     } else {
         throw "unknown system $System"
     }
+    New-T11OwnedVolume $volume
+    $containerId = New-T11OwnedContainer $Name $createArgs "broker"
+    $script:ActiveBroker = $Name
+    $script:ActiveContainerId = $containerId
+    [void](Invoke-DockerText @("start", $containerId))
+    Wait-ContainerLog $containerId $readyPattern $readyTimeout $Name
+    Start-Sleep -Milliseconds $settleMs
+    return $containerId
 }
 
 function Remove-T11Broker([string]$Name, [string]$System) {
     if ([string]::IsNullOrEmpty($Name)) { return }
-    $old = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & $DockerCli rm -f $Name *> $null
-        $removeExit = $LASTEXITCODE
-        & $DockerCli volume rm "$Name-data" *> $null
-        $volumeExit = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $old }
-    if ($removeExit -eq 0 -and $volumeExit -eq 0) {
-        Write-Log "cleaned isolated container and volume $Name"
+    $volumeName = "$Name-data"
+    $ownedIds = @($script:OwnedContainers.Values | Where-Object { $_.Name -eq $Name } | ForEach-Object { $_.Id })
+    $hadOwned = ($ownedIds.Count -gt 0) -or $script:OwnedVolumes.Contains($volumeName)
+    if (-not $hadOwned) {
+        Write-Log "cleanup note for ${Name}: no container/volume recorded as created by run $runId; leaving any same-name Docker resources untouched"
     } else {
-        Write-Log "cleanup note for ${Name}: rm=$removeExit volume=$volumeExit"
+        foreach ($containerId in $ownedIds) {
+            Remove-T11OwnedContainer $containerId
+        }
+        Remove-T11OwnedVolume $volumeName
+        $remainingContainers = @($script:OwnedContainers.Values | Where-Object { $_.Name -eq $Name })
+        $remainingVolume = $script:OwnedVolumes.Contains($volumeName)
+        if ($remainingContainers.Count -gt 0 -or $remainingVolume) {
+            Add-CleanupFailure "cleanup failed for ${Name}: one or more owned resources were not removed; see messages above"
+        } else {
+            Write-Log "cleaned isolated container and volume $Name"
+        }
     }
     if ($script:ActiveBroker -eq $Name) {
         $script:ActiveBroker = $null
-        $script:ActiveVolume = $null
+        $script:ActiveContainerId = $null
+    }
+}
+
+function Invoke-T11FinalCleanup {
+    foreach ($entry in @($script:OwnedContainers.Values)) {
+        try { Remove-T11OwnedContainer $entry.Id } catch {
+            Add-CleanupFailure "cleanup container $($entry.Id) failed: $($_.Exception.Message)"
+        }
+    }
+    # Helper containers started with --rm and the run's owner label were never in the
+    # creation ledger. Reconcile by label so an interrupted run does not leave them behind;
+    # inspect every candidate and require the exact owner before deleting.
+    try {
+        $listed = Invoke-DockerRaw @("ps", "-aq", "--filter", "label=t11.owner=$runId")
+        if ($listed.ExitCode -ne 0) {
+            Add-CleanupFailure "cleanup: cannot list containers labelled t11.owner=$runId (exit $($listed.ExitCode)): $($listed.Output)"
+        } else {
+            foreach ($containerId in @(([string]$listed.Output) -split "`r?`n" |
+                    ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                if ($script:OwnedContainers.Contains($containerId)) { continue }
+                $inspect = Invoke-DockerRaw @("container", "inspect", "--format",
+                    "{{json .Config.Labels}}", $containerId)
+                if ($inspect.ExitCode -ne 0) {
+                    if ($inspect.Output -notmatch "(?i)(no such (container|object)|container .* not found)") {
+                        Add-CleanupFailure "cleanup: cannot inspect labelled container $containerId`: $($inspect.Output)"
+                    }
+                    continue
+                }
+                $owner = Get-T11OwnerFromLabelsJson $inspect.Output
+                if ($owner -ne $runId) {
+                    Add-CleanupFailure "cleanup REFUSED for labelled container ${containerId}: t11.owner='$owner' != run '$runId'"
+                    continue
+                }
+                $remove = Invoke-DockerRaw @("rm", "-f", $containerId)
+                if ($remove.ExitCode -eq 0 -or $remove.Output -match "(?i)(no such (container|object)|container .* not found)") {
+                    Write-Log "cleaned labelled helper container $containerId"
+                } else {
+                    Add-CleanupFailure "cleanup failed for labelled container ${containerId}: rm exit $($remove.ExitCode): $($remove.Output)"
+                }
+            }
+        }
+    } catch {
+        Add-CleanupFailure "cleanup label reconciliation failed: $($_.Exception.Message)"
+    }
+    # Same reconciliation for helper volumes/networks whose creation failed owner
+    # verification before they could be recorded in the in-memory ledger.
+    foreach ($kind in @("volume", "network")) {
+        try {
+            $listed = Invoke-DockerRaw @($kind, "ls", "-q", "--filter", "label=t11.owner=$runId")
+            if ($listed.ExitCode -ne 0) {
+                Add-CleanupFailure "cleanup: cannot list ${kind}s labelled t11.owner=$runId (exit $($listed.ExitCode)): $($listed.Output)"
+                continue
+            }
+            foreach ($resource in @(([string]$listed.Output) -split "`r?`n" |
+                    ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                if ($kind -eq "volume" -and $script:OwnedVolumes.ContainsKey($resource)) { continue }
+                if ($kind -eq "network" -and $resource -eq $script:OwnedNetworkId) { continue }
+                $inspect = Invoke-DockerRaw @($kind, "inspect", "--format", "{{json .Labels}}", $resource)
+                if ($inspect.ExitCode -ne 0) {
+                    if ($inspect.Output -notmatch "(?i)(no such (volume|network|object)|(volume|network) .* not found)") {
+                        Add-CleanupFailure "cleanup: cannot inspect labelled ${kind} ${resource}: $($inspect.Output)"
+                    }
+                    continue
+                }
+                $owner = Get-T11OwnerFromLabelsJson $inspect.Output
+                if ($owner -ne $runId) {
+                    Add-CleanupFailure "cleanup REFUSED for labelled ${kind} ${resource}: t11.owner='$owner' != run '$runId'"
+                    continue
+                }
+                $remove = Invoke-DockerRaw @($kind, "rm", $resource)
+                if ($remove.ExitCode -eq 0 -or $remove.Output -match "(?i)(no such (volume|network|object)|(volume|network) .* not found)") {
+                    Write-Log "cleaned labelled helper ${kind} ${resource}"
+                } else {
+                    Add-CleanupFailure "cleanup failed for labelled ${kind} ${resource}: rm exit $($remove.ExitCode): $($remove.Output)"
+                }
+            }
+        } catch {
+            Add-CleanupFailure "cleanup ${kind} label reconciliation failed: $($_.Exception.Message)"
+        }
+    }
+    foreach ($volumeName in @($script:OwnedVolumes.Keys)) {
+        try { Remove-T11OwnedVolume $volumeName } catch {
+            Add-CleanupFailure "cleanup volume ${volumeName} failed: $($_.Exception.Message)"
+        }
+    }
+    if ($script:OwnedNetworkId) {
+        try { Remove-T11OwnedNetwork $script:OwnedNetworkId } catch {
+            Add-CleanupFailure "cleanup network $($script:OwnedNetworkId) failed: $($_.Exception.Message)"
+        }
     }
 }
 
 try {
     Write-Log "T11 run $runId starting in $resultDir"
     Write-Log "parameters: sizes=$($MessageSizes -join ',') messages/round=$MessagesPerRound rounds=$Rounds timeout=$TimeoutSeconds skipPackage=$SkipPackage"
-    $dirtyTracked = ((& git -C $projectRoot status --porcelain --untracked-files=no 2>$null) | Out-String).Trim()
-    $dirtyAll = ((& git -C $projectRoot status --porcelain --untracked-files=all 2>$null) | Out-String).Trim()
-    if (($dirtyTracked.Length -gt 0 -or $dirtyAll.Length -gt 0) -and -not $AllowDirty) {
-        throw "working tree has non-ignored changes; commit them or pass -AllowDirty only for exploration. tracked=[$dirtyTracked] all=[$dirtyAll]"
-    }
-    $commit = ((& git -C $projectRoot rev-parse HEAD 2>$null) | Out-String).Trim()
-    $branch = ((& git -C $projectRoot branch --show-current 2>$null) | Out-String).Trim()
+    $commit = Invoke-NativeCaptured -FilePath "git" -ArgumentList @(
+        "-C", $projectRoot, "rev-parse", "HEAD")
+    $branch = Invoke-NativeCaptured -FilePath "git" -ArgumentList @(
+        "-C", $projectRoot, "branch", "--show-current")
+
+    Write-Log "checking Docker container/volume/network names for run $runId before creating any resource"
+    Assert-T11CreatePreconditions
 
     # Pinned images and local tools.
     foreach ($image in @($RabbitDigest, $KafkaDigest)) {
@@ -566,62 +1039,96 @@ try {
     Write-Utf8 (Join-Path $resultDir "docker-info.json") $dockerInfoRaw
 
     $perfTestJar = Join-Path $toolsDir "perf-test-$PerfTestVersion.jar"
-    if (-not (Test-Path -LiteralPath $perfTestJar -PathType Leaf)) {
-        Write-Log "official RabbitMQ PerfTest jar missing; downloading release asset"
-        $url = "https://github.com/rabbitmq/rabbitmq-perf-test/releases/download/v$PerfTestVersion/perf-test-$PerfTestVersion.jar"
-        $node = Get-Command node.exe -ErrorAction Stop
-        $fetchScript = "const fs=require('fs');(async()=>{const r=await fetch(process.argv[1]);if(!r.ok)throw Error(r.status);fs.writeFileSync(process.argv[2],Buffer.from(await r.arrayBuffer()));})();"
-        & $node.Source -e $fetchScript $url $perfTestJar
-        if ($LASTEXITCODE -ne 0) { throw "PerfTest download failed" }
-    }
-    $perfHash = Get-Sha256 $perfTestJar
-    if ($perfHash -ne $ProbeTestJarSha256) { throw "PerfTest jar SHA-256 mismatch: $perfHash" }
-
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    foreach ($nested in @("amqp-client-5.26.0.jar", "slf4j-api-2.0.17.jar")) {
-        $target = Join-Path $toolsDir $nested
-        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
-            $zip = [IO.Compression.ZipFile]::OpenRead($perfTestJar)
-            try {
-                $entry = $zip.Entries | Where-Object FullName -eq "BOOT-INF/lib/$nested"
-                if (-not $entry) { throw "PerfTest jar missing nested $nested" }
-                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
-            } finally { $zip.Dispose() }
-        }
-    }
     $kafkaClientJar = Join-Path $toolsDir "kafka-libs/kafka-clients-4.0.0.jar"
-    if (-not (Test-Path -LiteralPath $kafkaClientJar -PathType Leaf)) {
-        [void][IO.Directory]::CreateDirectory((Split-Path $kafkaClientJar -Parent))
-        $extractName = "t11-extract-$RunTag"
-        try {
-            [void](Invoke-DockerText @("create", "--name", $extractName, $KafkaDigest))
-            [void](Invoke-DockerText @("cp", "${extractName}:/opt/kafka/libs/kafka-clients-4.0.0.jar", $kafkaClientJar))
-        } finally {
-            & $DockerCli rm -f $extractName *> $null
+    $toolsLock = Enter-T11Lock
+    try {
+        if (-not (Test-Path -LiteralPath $perfTestJar -PathType Leaf)) {
+            Write-Log "official RabbitMQ PerfTest jar missing; downloading release asset"
+            $url = "https://github.com/rabbitmq/rabbitmq-perf-test/releases/download/v$PerfTestVersion/perf-test-$PerfTestVersion.jar"
+            $node = Get-Command node.exe -ErrorAction Stop
+            $fetchScript = "const fs=require('fs');(async()=>{const r=await fetch(process.argv[1]);if(!r.ok)throw Error(r.status);fs.writeFileSync(process.argv[2],Buffer.from(await r.arrayBuffer()));})();"
+            $downloadTemp = "$perfTestJar.downloading-" + [Guid]::NewGuid().ToString("N")
+            try {
+                & $node.Source -e $fetchScript $url $downloadTemp
+                if ($LASTEXITCODE -ne 0) { throw "PerfTest download failed" }
+                if ((Get-Sha256 $downloadTemp) -ne $ProbeTestJarSha256) {
+                    throw "downloaded PerfTest jar SHA-256 mismatch"
+                }
+                [IO.File]::Move($downloadTemp, $perfTestJar)
+            } finally {
+                if (Test-Path -LiteralPath $downloadTemp) { Remove-Item -LiteralPath $downloadTemp -Force }
+            }
         }
+        $perfHash = Get-Sha256 $perfTestJar
+        if ($perfHash -ne $ProbeTestJarSha256) { throw "PerfTest jar SHA-256 mismatch: $perfHash" }
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        foreach ($nested in @("amqp-client-5.26.0.jar", "slf4j-api-2.0.17.jar")) {
+            $target = Join-Path $toolsDir $nested
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                $nestedTemp = "$target.tmp-" + [Guid]::NewGuid().ToString("N")
+                $zip = [IO.Compression.ZipFile]::OpenRead($perfTestJar)
+                try {
+                    $entry = $zip.Entries | Where-Object FullName -eq "BOOT-INF/lib/$nested"
+                    if (-not $entry) { throw "PerfTest jar missing nested $nested" }
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $nestedTemp, $true)
+                    [IO.File]::Move($nestedTemp, $target)
+                } finally {
+                    $zip.Dispose()
+                    if (Test-Path -LiteralPath $nestedTemp) { Remove-Item -LiteralPath $nestedTemp -Force }
+                }
+            }
+        }
+        if (-not (Test-Path -LiteralPath $kafkaClientJar -PathType Leaf)) {
+            [void][IO.Directory]::CreateDirectory((Split-Path $kafkaClientJar -Parent))
+            $extractArgs = @("create", "--name", $extractName, "--label", "t11.owner=$runId", $KafkaDigest)
+            $extractId = $null
+            $extractTemp = "$kafkaClientJar.tmp-" + [Guid]::NewGuid().ToString("N")
+            try {
+                $extractId = New-T11OwnedContainer $extractName $extractArgs "extract"
+                [void](Invoke-DockerText @("cp", "${extractId}:/opt/kafka/libs/kafka-clients-4.0.0.jar", $extractTemp))
+                [IO.File]::Move($extractTemp, $kafkaClientJar)
+            } finally {
+                if ($extractId) { Remove-T11OwnedContainer $extractId }
+                if (Test-Path -LiteralPath $extractTemp) { Remove-Item -LiteralPath $extractTemp -Force }
+            }
+        }
+    } finally {
+        $toolsLock.Dispose()
     }
-    $probeClasses = Join-Path $toolsDir "probe-classes"
-    [void][IO.Directory]::CreateDirectory($probeClasses)
+    if ($script:CleanupFailures.Count -gt 0) {
+        throw "official tool extraction cleanup did not complete cleanly"
+    }
+    $perfTestJarContainerPath = "/work/" + (Get-PosixRelativePath $projectRoot $perfTestJar)
     $javac = (Get-Command javac.exe -ErrorAction Stop).Source
-    & $javac --release 21 -encoding UTF-8 -cp "$toolsDir\amqp-client-5.26.0.jar;$toolsDir\slf4j-api-2.0.17.jar" -d $probeClasses (Join-Path $projectRoot "scripts/t11/AmqpRecoveryProbe.java")
+    & $javac --release 21 -encoding UTF-8 -cp "$toolsDir\amqp-client-5.26.0.jar;$toolsDir\slf4j-api-2.0.17.jar" -d $probeClassesDir (Join-Path $projectRoot "scripts/t11/AmqpRecoveryProbe.java")
     if ($LASTEXITCODE -ne 0) { throw "AMQP probe compilation failed" }
-    & $javac --release 21 -encoding UTF-8 -cp "$kafkaClientJar;$toolsDir\slf4j-api-2.0.17.jar" -d $probeClasses (Join-Path $projectRoot "scripts/t11/KafkaRecoveryProbe.java")
+    & $javac --release 21 -encoding UTF-8 -cp "$kafkaClientJar;$toolsDir\slf4j-api-2.0.17.jar" -d $probeClassesDir (Join-Path $projectRoot "scripts/t11/KafkaRecoveryProbe.java")
     if ($LASTEXITCODE -ne 0) { throw "Kafka probe compilation failed" }
+    $script:ProbeClassesContainerDir = "/work/" + (Get-PosixRelativePath $projectRoot $probeClassesDir)
     Write-Log "official PerfTest sha256=$perfHash; probes compiled"
 
     # Build the actual mq artifact and bind the run to exact inputs.
     $buildLog = Join-Path $resultDir "build-mq.log"
-    if (-not $SkipPackage) {
-        $buildExit = Invoke-NativeToUtf8Log $Maven @("-o", "-B", "-ntp", "-f", (Join-Path $projectRoot "mq/pom.xml"), "-DskipTests", "clean", "package") $buildLog
-        Write-Utf8 (Join-Path $resultDir "build-mq.exit.txt") ([string]$buildExit)
-        if ($buildExit -ne 0) { throw "mq clean package failed exit $buildExit; see $buildLog" }
-    }
-    $mqJar = Join-Path $projectRoot "mq/target/mq-0.0.1-SNAPSHOT.jar"
-    if (-not (Test-Path -LiteralPath $mqJar -PathType Leaf)) { throw "mq jar missing: $mqJar" }
-    $mqJarHash = Get-Sha256 $mqJar
+    $sourceJar = Join-Path $projectRoot "mq/target/mq-0.0.1-SNAPSHOT.jar"
     $archivedJar = Join-Path $resultDir "executed-mq-t11.jar"
-    Copy-Item -LiteralPath $mqJar -Destination $archivedJar
-    if ((Get-Sha256 $archivedJar) -ne $mqJarHash) { throw "archived mq jar hash mismatch" }
+    $buildLock = Enter-T11Lock
+    try {
+        if (-not $SkipPackage) {
+            $buildExit = Invoke-NativeToUtf8Log $Maven @("-o", "-B", "-ntp", "-f", (Join-Path $projectRoot "mq/pom.xml"), "-DskipTests", "clean", "package") $buildLog
+            Write-Utf8 (Join-Path $resultDir "build-mq.exit.txt") ([string]$buildExit)
+            if ($buildExit -ne 0) { throw "mq clean package failed exit $buildExit; see $buildLog" }
+        }
+        if (-not (Test-Path -LiteralPath $sourceJar -PathType Leaf)) { throw "mq jar missing: $sourceJar" }
+        $mqJarHash = Get-Sha256 $sourceJar
+        [IO.File]::Copy($sourceJar, $archivedJar, $true)
+        if ((Get-Sha256 $sourceJar) -ne $mqJarHash -or (Get-Sha256 $archivedJar) -ne $mqJarHash) {
+            throw "mq jar changed while being archived for T11; refusing mixed-version evidence"
+        }
+    } finally {
+        $buildLock.Dispose()
+    }
+    $script:MqExecutedJarContainerPath = "/work/" + (Get-PosixRelativePath $projectRoot $archivedJar)
 
     $scriptHashes = [ordered]@{}
     foreach ($name in @("scripts/t11-benchmark.ps1", "scripts/t11/t11-recompute.py", "scripts/t11/AmqpRecoveryProbe.java",
@@ -683,8 +1190,7 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
     }
     Write-Utf8 (Join-Path $resultDir "run.json") (($runMeta | ConvertTo-Json -Depth 8) + "`n")
 
-    [void](Invoke-DockerText @("network", "create", "--label", "t11.owner=$runId", $networkName))
-    $script:NetworkCreated = $true
+    New-T11OwnedNetwork
     Write-Log "created isolated network $networkName; build commit=$commit jar=$mqJarHash"
 
     for ($roundNumber = 1; $roundNumber -le $Rounds; $roundNumber++) {
@@ -708,17 +1214,20 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
                 $startedSentinelRel = Get-PosixRelativePath $projectRoot $startedSentinel
                 $startedSentinelContainer = "/work/$startedSentinelRel"
                 Write-Log "round=$roundNumber size=$size system=$system sequence=$($script:Sequence) queue/topic=$queueOrTopic START"
+                $brokerId = $null
                 try {
-                    New-T11Broker $system $brokerName $size
+                    $brokerId = New-T11Broker $system $brokerName $size
                     $topicConfigLog = Join-Path $logsDir "kafka-config-$size-r$roundNumber.txt"
                     if ($system -eq "kafka") {
                         $topicCreateLog = Join-Path $logsDir "kafka-create-$size-r$roundNumber.log"
-                        $createArgs = @("run", "--rm", "--network", $networkName, "--entrypoint", "/opt/kafka/bin/kafka-topics.sh",
+                        $createArgs = @("run", "--rm", "--label", "t11.owner=$runId", "--network", $networkName,
+                            "--entrypoint", "/opt/kafka/bin/kafka-topics.sh",
                             $KafkaDigest, "--bootstrap-server", "${brokerName}:9092", "--create", "--topic", $queueOrTopic,
                             "--partitions", "1", "--replication-factor", "1", "--config", "flush.messages=1")
                         $topicExit = Invoke-NativeToUtf8Log $DockerCli $createArgs $topicCreateLog
                         if ($topicExit -ne 0) { throw "kafka topic create exit $topicExit; see $topicCreateLog" }
-                        $describeArgs = @("run", "--rm", "--network", $networkName, "--entrypoint", "/opt/kafka/bin/kafka-configs.sh",
+                        $describeArgs = @("run", "--rm", "--label", "t11.owner=$runId", "--network", $networkName,
+                            "--entrypoint", "/opt/kafka/bin/kafka-configs.sh",
                             $KafkaDigest, "--bootstrap-server", "${brokerName}:9092", "--entity-type", "topics",
                             "--entity-name", $queueOrTopic, "--describe", "--all")
                         $describeExit = Invoke-NativeToUtf8Log $DockerCli $describeArgs $topicConfigLog
@@ -730,14 +1239,15 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
                         Start-Sleep -Milliseconds 400
                     }
 
-                    $memBefore = Get-BrokerMemory $brokerName
-                    $cpuBefore = Get-CpuUsageUsec $brokerName
+                    $memBefore = Get-BrokerMemory $brokerId
+                    $cpuBefore = Get-CpuUsageUsec $brokerId
                     $sw = [Diagnostics.Stopwatch]::StartNew()
                     if ($system -eq "mq" -or $system -eq "rabbitmq") {
                         $uriUser = if ($system -eq "mq") { "guest:guest" } else { "${RabbitUser}:${RabbitPassword}" }
-                        $runArgs = @("run", "--rm", "--network", $networkName, "--entrypoint", "/opt/java/openjdk/bin/java",
+                        $runArgs = @("run", "--rm", "--label", "t11.owner=$runId", "--network", $networkName,
+                            "--entrypoint", "/opt/java/openjdk/bin/java",
                             "-v", "${rootForward}:/work:ro", $KafkaDigest, "-Xms256m", "-Xmx256m",
-                            "-jar", "/work/experiments/T11-tools/perf-test-$PerfTestVersion.jar",
+                            "-jar", $perfTestJarContainerPath,
                             "--uri", "amqp://${uriUser}@${brokerName}:5672/%2f",
                             "--queue", $queueOrTopic, "--routing-key", $queueOrTopic, "--exchange=", "--predeclared",
                             "--auto-delete", "false", "--flag", "persistent", "--producers", "1", "--consumers", "0",
@@ -749,7 +1259,8 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
                         # With batch.size=0 Kafka rounds the producer buffer allocation up; 2*body is
                         # the tested smallest common budget that fits one batch and not two for both sizes.
                         $bufferMemory = [int](2 * $size)
-                        $runArgs = @("run", "--rm", "--network", $networkName, "--entrypoint", "/opt/kafka/bin/kafka-producer-perf-test.sh",
+                        $runArgs = @("run", "--rm", "--label", "t11.owner=$runId", "--network", $networkName,
+                            "--entrypoint", "/opt/kafka/bin/kafka-producer-perf-test.sh",
                             $KafkaDigest, "--topic", $queueOrTopic, "--num-records", [string]$MessagesPerRound,
                             "--record-size", [string]$size, "--throughput", "-1", "--producer-props",
                             "bootstrap.servers=${brokerName}:9092", "acks=all", "enable.idempotence=true",
@@ -759,8 +1270,8 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
                     }
                     $sw.Stop()
                     $producerWallMs = $sw.Elapsed.TotalMilliseconds
-                    $cpuAfter = Get-CpuUsageUsec $brokerName
-                    $memAfter = Get-BrokerMemory $brokerName
+                    $cpuAfter = Get-CpuUsageUsec $brokerId
+                    $memAfter = Get-BrokerMemory $brokerId
                     if ($producerExit -ne 0) {
                         throw "producer exited $producerExit for $system size=$size round=$roundNumber; see $producerLog"
                     }
@@ -786,32 +1297,54 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
 
                     # Crash the broker process and restart the same container/data volume.
                     Write-Log "round=$roundNumber size=$size system=$system completed producer: $([Math]::Round($producerWallMs,1)) ms; $($pm.throughput) msg/s; killing+restarting for recovery timing"
-                    [void](Invoke-DockerText @("kill", $brokerName))
-                    if ($system -eq "mq") {
-                        $probeRun = Start-AmqpRecoveryProbe $brokerName "guest" "guest" $queueOrTopic $MessagesPerRound $startedSentinel $startedSentinelContainer
-                    } elseif ($system -eq "rabbitmq") {
-                        $probeRun = Start-AmqpRecoveryProbe $brokerName $RabbitUser $RabbitPassword $queueOrTopic $MessagesPerRound $startedSentinel $startedSentinelContainer
-                    } else {
-                        $probeRun = Start-KafkaRecoveryProbe "${brokerName}:9092" $queueOrTopic $MessagesPerRound $startedSentinel $startedSentinelContainer
+                    [void](Invoke-DockerText @("kill", $brokerId))
+                    $probeRun = $null
+                    try {
+                        if ($system -eq "mq") {
+                            $probeRun = Start-AmqpRecoveryProbe $brokerName "guest" "guest" $queueOrTopic $MessagesPerRound $startedSentinel $startedSentinelContainer
+                        } elseif ($system -eq "rabbitmq") {
+                            $probeRun = Start-AmqpRecoveryProbe $brokerName $RabbitUser $RabbitPassword $queueOrTopic $MessagesPerRound $startedSentinel $startedSentinelContainer
+                        } else {
+                            $probeRun = Start-KafkaRecoveryProbe "${brokerName}:9092" $queueOrTopic $MessagesPerRound $startedSentinel $startedSentinelContainer
+                        }
+                        Wait-ProbeStarted $probeRun.Process $probeRun.Tasks $startedSentinel "$system recovery"
+                        Register-T11RecoveryProbe $probeRun
+                        $restartSw = [Diagnostics.Stopwatch]::StartNew()
+                        $old = $ErrorActionPreference
+                        $ErrorActionPreference = "Continue"
+                        try { [void](& $DockerCli start $brokerId 2>&1 | Out-String); $startExit = $LASTEXITCODE } finally { $ErrorActionPreference = $old }
+                        if ($startExit -ne 0) { throw "docker start $brokerId ($brokerName) exit $startExit" }
+                        Wait-ProbeReadyFile $probeRun.Process $startedSentinel $restartSw "$system recovery"
+                        $recoveryMs = $restartSw.Elapsed.TotalMilliseconds
+                        $recoveryOut = Complete-ProbeProcess $probeRun.Process $probeRun.Tasks $recoveryLog ($recoveryLog + ".stderr.txt")
+                        $postProbe = Parse-ProbeOutput $recoveryOut $MessagesPerRound
+                        Stop-T11RecoveryProbe $probeRun
+                        $probeRun = $null
+                    } finally {
+                        if ($null -ne $probeRun) { Stop-T11RecoveryProbe $probeRun }
                     }
-                    Wait-ProbeStarted $probeRun.Process $probeRun.Tasks $startedSentinel "$system recovery"
-                    $restartSw = [Diagnostics.Stopwatch]::StartNew()
-                    $old = $ErrorActionPreference
-                    $ErrorActionPreference = "Continue"
-                    try { [void](& $DockerCli start $brokerName 2>&1 | Out-String); $startExit = $LASTEXITCODE } finally { $ErrorActionPreference = $old }
-                    if ($startExit -ne 0) { throw "docker start $brokerName exit $startExit" }
-                    Wait-ProbeReadyFile $probeRun.Process $startedSentinel $restartSw "$system recovery"
-                    $recoveryMs = $restartSw.Elapsed.TotalMilliseconds
-                    $recoveryOut = Complete-ProbeProcess $probeRun.Process $probeRun.Tasks $recoveryLog ($recoveryLog + ".stderr.txt")
-                    $postProbe = Parse-ProbeOutput $recoveryOut $MessagesPerRound
 
                     # Preserve broker stdout/stderr before removing the container, including both boots.
-                    $null = Invoke-NativeToUtf8Log $DockerCli @("logs", $brokerName) $brokerLog
+                    $null = Invoke-NativeToUtf8Log $DockerCli @("logs", $brokerId) $brokerLog
                     if (-not (Test-Path -LiteralPath $brokerLog -PathType Leaf) -or (Get-Item -LiteralPath $brokerLog).Length -eq 0) { throw "broker log is empty: $brokerLog" }
 
                     $usedCpuUsec = $cpuAfter - $cpuBefore
                     $usedMs = $usedCpuUsec / 1000.0
-                    $cores = $usedCpuUsec / ($producerWallMs * 1000.0)
+                    # The CPU counter covers the whole docker-run lifecycle, so the matching
+                    # denominator is producer_wall_ms. tool_wall_ms is recorded for reference
+                    # but must not be mixed with the wider CPU numerator window.
+                    $toolWallMs = $MessagesPerRound * 1000.0 / $pm.throughput
+                    if (-not ($toolWallMs -gt 0.0)) {
+                        throw "tool throughput implies non-positive wall $toolWallMs ms"
+                    }
+                    # Compute and write derived values from the F3-rounded CSV operands so
+                    # the independent audit reproduces cores exactly even for short windows.
+                    $toolWallCsv = [double]::Parse((Format-Double $toolWallMs "F3"), $Invariant)
+                    $producerWallCsv = [double]::Parse((Format-Double $producerWallMs "F3"), $Invariant)
+                    if ($toolWallCsv -gt $producerWallCsv) {
+                        throw "tool throughput implies wall $toolWallCsv ms outside (0, producer wall $producerWallCsv ms]"
+                    }
+                    $cores = $usedCpuUsec / ($producerWallCsv * 1000.0)
                     $row = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
                     $row["run_id"] = $runId
                     $row["sequence"] = [string]$script:Sequence
@@ -821,7 +1354,8 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
                     $row["queue_or_topic"] = $queueOrTopic
                     $row["messages_requested"] = [string]$MessagesPerRound
                     $row["producer_exit_code"] = [string]$producerExit
-                    $row["producer_wall_ms"] = Format-Double $producerWallMs "F3"
+                    $row["producer_wall_ms"] = Format-Double $producerWallCsv "F3"
+                    $row["tool_wall_ms"] = Format-Double $toolWallCsv "F3"
                     $row["throughput_msg_s"] = Format-Double $pm.throughput "F6"
                     $row["throughput_mib_s"] = Format-Double ($pm.throughput * $size / 1048576.0) "F6"
                     $row["p50_ms"] = Format-Double $pm.p50 "F6"
@@ -868,10 +1402,16 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
                         (Format-Double $usedMs "F3"), (Format-Double $cores "F4"), $memAfter.peak, (Format-Double $recoveryMs "F1"))
                 } catch {
                     Write-Log "ERROR in round=$roundNumber size=$size system=${system}: $($_.Exception.Message)"
-                    try { Write-Log ("broker tail: " + (Get-LogTailSafe $brokerName 30)) } catch {}
+                    try {
+                        $tailRef = if ($brokerId) { $brokerId } elseif ($script:ActiveBroker -eq $brokerName) { $script:ActiveContainerId } else { $null }
+                        if ($tailRef) { Write-Log ("broker tail: " + (Get-LogTailSafe $tailRef 30)) }
+                    } catch {}
                     throw
                 } finally {
                     Remove-T11Broker $brokerName $system
+                }
+                if ($script:CleanupFailures.Count -gt 0) {
+                    throw "owned cleanup failed after $system size=$size round=$roundNumber; refusing to continue contaminated measurements"
                 }
             }
         }
@@ -887,6 +1427,10 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
     }
     $verificationSummary = (Get-Content -LiteralPath (Join-Path $resultDir "verification.txt") | Select-Object -First 3) -join "; "
     Write-Log "T11 run $runId PASS: $verificationSummary"
+    Invoke-T11FinalCleanup
+    if ($script:OwnedContainers.Count -gt 0 -or $script:OwnedVolumes.Count -gt 0 -or $null -ne $script:OwnedNetworkId -or $script:CleanupFailures.Count -gt 0) {
+        throw "T11 cleanup incomplete; refusing to mark the run PASS: $($script:CleanupFailures -join '; ')"
+    }
     $ended = [DateTime]::UtcNow
     $completion = @"
 run_id=$runId
@@ -905,11 +1449,10 @@ rounds_csv=rounds.csv
     Write-Log $_.ScriptStackTrace
     exit 1
 } finally {
-    if ($script:ActiveBroker) {
-        try { Write-Log ("failure broker tail: " + (Get-LogTailSafe $script:ActiveBroker 40)) } catch {}
-        try { & $DockerCli rm -f $script:ActiveBroker *> $null } catch {}
+    if ($script:ActiveContainerId) {
+        try { Write-Log ("failure broker tail: " + (Get-LogTailSafe $script:ActiveContainerId 40)) } catch {}
     }
-    if ($script:NetworkCreated) {
-        try { & $DockerCli network rm $networkName *> $null } catch {}
+    try { Invoke-T11FinalCleanup } catch {
+        try { Write-Log "final cleanup wrapper failed: $($_.Exception.Message)" } catch {}
     }
 }

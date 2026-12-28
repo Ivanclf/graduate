@@ -20,11 +20,12 @@ public enum AmqpFrameType {
     }
 
     public static Optional<AmqpFrameType> find(int wireValue) {
-        for (AmqpFrameType type : values()) {
-            if (type.wireValue == wireValue) {
-                return Optional.of(type);
-            }
-        }
-        return Optional.empty();
+        return switch (wireValue) {
+            case AmqpConstants.FRAME_METHOD -> Optional.of(METHOD);
+            case AmqpConstants.FRAME_HEADER -> Optional.of(HEADER);
+            case AmqpConstants.FRAME_BODY -> Optional.of(BODY);
+            case AmqpConstants.FRAME_HEARTBEAT -> Optional.of(HEARTBEAT);
+            default -> Optional.empty();
+        };
     }
 }

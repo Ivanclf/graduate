@@ -1,8 +1,16 @@
 package com.project.mq.protocol;
 
-import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -178,7 +186,9 @@ public final class AmqpCommandCodec {
                 out.writeTable(c.arguments());
             }
         }
-        return new AmqpFrame(AmqpFrameType.METHOD, command.channel(), out.toByteArray());
+        // toByteArray() already returns a fresh array that nothing else references; adopt
+        // it instead of paying for a second full-frame defensive copy in AmqpFrame.
+        return AmqpFrame.fromOwnedPayload(AmqpFrameType.METHOD, command.channel(), out.toByteArray());
     }
 
     public static AmqpCommand decode(AmqpFrame frame) {
@@ -188,7 +198,7 @@ public final class AmqpCommandCodec {
                     "AMQP commands are METHOD frames, got " + frame.type());
         }
 
-        Reader in = new Reader(frame.payload());
+        Reader in = new Reader(frame.payloadView());
         if (in.remaining() < 4) {
             throw AmqpProtocolException.syntaxError(
                     "Malformed method frame: class-id and method-id need four bytes", 0, 0);
@@ -338,31 +348,46 @@ public final class AmqpCommandCodec {
     }
 
     private static final class Writer {
-        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        private byte[] buffer = new byte[32];
+        private int size;
+
+        private void ensure(int extra) {
+            int needed = size + extra;
+            if (needed < 0) {
+                throw new IllegalArgumentException("AMQP method payload is too large");
+            }
+            if (needed > buffer.length) {
+                int capacity = Math.max(needed, buffer.length + (buffer.length >> 1) + 8);
+                buffer = Arrays.copyOf(buffer, capacity);
+            }
+        }
 
         void writeOctet(int value) {
             if (value < 0 || value > 0xFF) {
                 throw new IllegalArgumentException("octet out of range: " + value);
             }
-            buffer.write(value);
+            ensure(1);
+            buffer[size++] = (byte) value;
         }
 
         void writeShort(int value) {
             if (value < 0 || value > 0xFFFF) {
                 throw new IllegalArgumentException("unsigned short out of range: " + value);
             }
-            buffer.write((value >>> 8) & 0xFF);
-            buffer.write(value & 0xFF);
+            ensure(2);
+            buffer[size++] = (byte) (value >>> 8);
+            buffer[size++] = (byte) value;
         }
 
         void writeUnsignedInt(long value) {
             if (value < 0 || value > 0xFFFF_FFFFL) {
                 throw new IllegalArgumentException("unsigned int out of range: " + value);
             }
-            buffer.write((int) ((value >>> 24) & 0xFF));
-            buffer.write((int) ((value >>> 16) & 0xFF));
-            buffer.write((int) ((value >>> 8) & 0xFF));
-            buffer.write((int) (value & 0xFF));
+            ensure(4);
+            buffer[size++] = (byte) (value >>> 24);
+            buffer[size++] = (byte) (value >>> 16);
+            buffer[size++] = (byte) (value >>> 8);
+            buffer[size++] = (byte) value;
         }
 
         void writeShortstr(String value) {
@@ -398,7 +423,9 @@ public final class AmqpCommandCodec {
         }
 
         void writeBytes(byte[] value) {
-            buffer.write(value, 0, value.length);
+            ensure(value.length);
+            System.arraycopy(value, 0, buffer, size, value.length);
+            size += value.length;
         }
 
         void writeTable(Map<String, Object> table) {
@@ -410,51 +437,99 @@ public final class AmqpCommandCodec {
             Writer body = new Writer();
             for (Map.Entry<String, Object> entry : table.entrySet()) {
                 body.writeShortstr(entry.getKey());
-                Object value = entry.getValue();
-                if (value instanceof String string) {
-                    body.writeOctet('S');
-                    body.writeLongstr(string);
-                } else if (value instanceof Boolean flag) {
-                    body.writeOctet('t');
-                    body.writeOctet(flag ? 1 : 0);
-                } else if (value instanceof Integer number) {
-                    body.writeOctet('I');
-                    body.writeUnsignedInt(number & 0xFFFF_FFFFL);
-                } else if (value instanceof Long number) {
-                    body.writeOctet('l');
-                    body.writeLong(number);
-                } else if (value instanceof Map<?, ?> nested) {
-                    body.writeOctet('F');
-                    @SuppressWarnings("unchecked")
-                    Map<String, Object> stringKeyed = (Map<String, Object>) nested;
-                    body.writeTable(stringKeyed, depth + 1);
-                } else {
-                    throw new IllegalArgumentException("Unsupported AMQP table value: " + value);
-                }
+                writeFieldValue(body, entry.getValue(), depth);
             }
             byte[] encoded = body.toByteArray();
             writeUnsignedInt(encoded.length);
             writeBytes(encoded);
         }
 
+        private void writeFieldValue(Writer target, Object value, int depth) {
+            if (value instanceof String string) {
+                target.writeOctet('S');
+                target.writeLongstr(string);
+            } else if (value == null) {
+                target.writeOctet('V');
+            } else if (value instanceof Boolean flag) {
+                target.writeOctet('t');
+                target.writeOctet(flag ? 1 : 0);
+            } else if (value instanceof Byte number) {
+                target.writeOctet('b');
+                target.writeOctet(number & 0xFF);
+            } else if (value instanceof Short number) {
+                target.writeOctet('s');
+                target.writeShort(number & 0xFFFF);
+            } else if (value instanceof Integer number) {
+                target.writeOctet('I');
+                target.writeUnsignedInt(number & 0xFFFF_FFFFL);
+            } else if (value instanceof Long number) {
+                target.writeOctet('l');
+                target.writeLong(number);
+            } else if (value instanceof Float number) {
+                target.writeOctet('f');
+                target.writeUnsignedInt(Float.floatToRawIntBits(number) & 0xFFFF_FFFFL);
+            } else if (value instanceof Double number) {
+                target.writeOctet('d');
+                target.writeLong(Double.doubleToRawLongBits(number));
+            } else if (value instanceof BigDecimal number) {
+                if (number.scale() < 0 || number.scale() > 255
+                        || number.unscaledValue().bitLength() > 31) {
+                    throw new IllegalArgumentException(
+                            "AMQP decimal does not fit an unsigned octet scale and signed 32-bit value: "
+                                    + number);
+                }
+                target.writeOctet('D');
+                target.writeOctet(number.scale());
+                target.writeUnsignedInt(number.unscaledValue().intValue() & 0xFFFF_FFFFL);
+            } else if (value instanceof byte[] bytes) {
+                target.writeOctet('x');
+                target.writeLongstr(bytes);
+            } else if (value instanceof AmqpBytes bytes) {
+                target.writeOctet('x');
+                target.writeLongstr(bytes.bytes());
+            } else if (value instanceof List<?> list) {
+                target.writeOctet('A');
+                Writer array = new Writer();
+                for (Object item : list) {
+                    writeFieldValue(array, item, depth + 1);
+                }
+                byte[] encodedArray = array.toByteArray();
+                target.writeUnsignedInt(encodedArray.length);
+                target.writeBytes(encodedArray);
+            } else if (value instanceof Map<?, ?> nested) {
+                target.writeOctet('F');
+                @SuppressWarnings("unchecked")
+                Map<String, Object> stringKeyed = (Map<String, Object>) nested;
+                target.writeTable(stringKeyed, depth + 1);
+            } else {
+                throw new IllegalArgumentException("Unsupported AMQP table value: " + value);
+            }
+        }
+
         void writeLong(long value) {
-            buffer.write((int) ((value >>> 56) & 0xFF));
-            buffer.write((int) ((value >>> 48) & 0xFF));
-            buffer.write((int) ((value >>> 40) & 0xFF));
-            buffer.write((int) ((value >>> 32) & 0xFF));
-            buffer.write((int) ((value >>> 24) & 0xFF));
-            buffer.write((int) ((value >>> 16) & 0xFF));
-            buffer.write((int) ((value >>> 8) & 0xFF));
-            buffer.write((int) (value & 0xFF));
+            ensure(8);
+            buffer[size++] = (byte) (value >>> 56);
+            buffer[size++] = (byte) (value >>> 48);
+            buffer[size++] = (byte) (value >>> 40);
+            buffer[size++] = (byte) (value >>> 32);
+            buffer[size++] = (byte) (value >>> 24);
+            buffer[size++] = (byte) (value >>> 16);
+            buffer[size++] = (byte) (value >>> 8);
+            buffer[size++] = (byte) value;
         }
 
         byte[] toByteArray() {
-            return buffer.toByteArray();
+            // Returning the backing array when it is exactly full avoids a copy; the frame
+            // adopts ownership through AmqpFrame.fromOwnedPayload and never mutates it.
+            return size == buffer.length ? buffer : Arrays.copyOf(buffer, size);
         }
     }
 
     private static final class Reader {
         private final byte[] bytes;
+        // Most hot methods (basic.ack/nack/reject/get) carry no strings; allocate the strict
+        // decoder only when a string field is actually decoded.
+        private CharsetDecoder utf8;
         private int position;
 
         Reader(byte[] bytes) {
@@ -484,6 +559,17 @@ public final class AmqpCommandCodec {
             return value;
         }
 
+        private CharsetDecoder utf8() {
+            CharsetDecoder decoder = utf8;
+            if (decoder == null) {
+                decoder = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT);
+                utf8 = decoder;
+            }
+            return decoder;
+        }
+
         long readUnsignedInt() {
             require(4);
             long value = ((long) (bytes[position] & 0xFF) << 24)
@@ -506,26 +592,69 @@ public final class AmqpCommandCodec {
         String readShortstr() {
             int length = readOctet();
             require(length);
-            String value = new String(bytes, position, length, StandardCharsets.UTF_8);
+            // AMQP identifiers are UTF-8 strings. Decoding must not silently replace
+            // malformed bytes with U+FFFD: two distinct wire names would otherwise collapse
+            // onto the same Java string and therefore onto the same queue key.
+            String value = decodeUtf8(position, length);
             position += length;
             return value;
         }
 
         byte[] readLongstrBytes() {
-            long length = readUnsignedInt();
-            if (length > Integer.MAX_VALUE || length > remaining()) {
-                throw new IllegalArgumentException(
-                        "invalid longstr length " + length + ", only " + remaining() + " bytes remain");
-            }
-            require((int) length);
-            byte[] value = new byte[(int) length];
+            int length = readLengthPrefixedSize("longstr");
+            byte[] value = new byte[length];
             System.arraycopy(bytes, position, value, 0, value.length);
             position += value.length;
             return value;
         }
 
         String readLongstr() {
-            return new String(readLongstrBytes(), StandardCharsets.UTF_8);
+            int length = readLengthPrefixedSize("longstr");
+            String value = decodeUtf8(position, length);
+            position += length;
+            return value;
+        }
+
+        /**
+         * A field-table 'S' value is a byte string, not an identifier. Keep valid UTF-8 as
+         * a String for queue-argument API compatibility, but preserve arbitrary bytes
+         * instead of rejecting legal RabbitMQ clients that send binary longstr values.
+         */
+        private Object readLongstrValue() {
+            int length = readLengthPrefixedSize("longstr");
+            int start = position;
+            position += length;
+            CharsetDecoder decoder = utf8();
+            decoder.reset();
+            try {
+                return decoder.decode(ByteBuffer.wrap(bytes, start, length)).toString();
+            } catch (CharacterCodingException binary) {
+                byte[] raw = new byte[length];
+                System.arraycopy(bytes, start, raw, 0, length);
+                return new AmqpBytes(raw);
+            }
+        }
+
+        private int readLengthPrefixedSize(String what) {
+            long length = readUnsignedInt();
+            if (length > Integer.MAX_VALUE || length > remaining()) {
+                throw new IllegalArgumentException(
+                        "invalid " + what + " length " + length + ", only " + remaining()
+                                + " bytes remain");
+            }
+            return (int) length;
+        }
+
+        private String decodeUtf8(int offset, int length) {
+            CharsetDecoder decoder = utf8();
+            decoder.reset();
+            try {
+                return decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString();
+            } catch (CharacterCodingException malformed) {
+                throw new IllegalArgumentException(
+                        "invalid UTF-8 sequence at offset " + offset + " (" + length + " bytes)",
+                        malformed);
+            }
         }
 
         boolean readSingleBit() {
@@ -551,25 +680,13 @@ public final class AmqpCommandCodec {
 
         private Map<String, Object> readTable(int depth) {
             requireFieldTableDepth(depth);
-            long length = readUnsignedInt();
-            if (length > Integer.MAX_VALUE || length > remaining()) {
-                throw new IllegalArgumentException(
-                        "invalid table length " + length + ", only " + remaining() + " bytes remain");
-            }
-            int end = position + (int) length;
+            int length = readLengthPrefixedSize("table");
+            int end = position + length;
             Map<String, Object> table = new LinkedHashMap<>();
             while (position < end) {
                 String key = readShortstr();
                 int tag = readOctet();
-                Object value = switch (tag) {
-                    case 'S' -> readLongstr();
-                    case 't' -> readBoolean();
-                    case 'I' -> (int) readUnsignedInt();
-                    case 'l' -> readLong();
-                    case 'F' -> readTable(depth + 1);
-                    default -> throw new IllegalArgumentException(
-                            "unsupported AMQP field-table type tag 0x" + Integer.toHexString(tag));
-                };
+                Object value = readFieldValue(tag, depth);
                 if (position > end) {
                     throw new IllegalArgumentException("field-table entry overruns its declared length");
                 }
@@ -579,6 +696,53 @@ public final class AmqpCommandCodec {
                 throw new IllegalArgumentException("field-table length does not end on an entry boundary");
             }
             return table;
+        }
+
+        /**
+         * Decodes one AMQP 0-9-1 field value. The returned Java representation is
+         * deliberately value-oriented (small integers widen to Integer/Long, decimals to
+         * BigDecimal); only the wire tag distinguishes e.g. 'I' from 'i'.
+         */
+        private Object readFieldValue(int tag, int depth) {
+            return switch (tag) {
+                case 't' -> readBoolean();
+                case 'b' -> (int) (byte) readOctet();
+                case 'B' -> readOctet();
+                case 's', 'U' -> (int) (short) readUnsignedShort();
+                case 'u' -> readUnsignedShort();
+                case 'I' -> (int) readUnsignedInt();
+                case 'i' -> readUnsignedInt();
+                case 'l', 'L', 'T' -> readLong();
+                case 'f' -> Float.intBitsToFloat((int) readUnsignedInt());
+                case 'd' -> Double.longBitsToDouble(readLong());
+                case 'D' -> {
+                    int scale = readOctet();
+                    int unscaled = (int) readUnsignedInt();
+                    yield new BigDecimal(BigInteger.valueOf(unscaled), scale);
+                }
+                case 'S' -> readLongstrValue();
+                case 'x' -> readLongstrBytes();
+                case 'A' -> readArray(depth + 1);
+                case 'F' -> readTable(depth + 1);
+                case 'V' -> null;
+                default -> throw new IllegalArgumentException(
+                        "unsupported AMQP field-table type tag 0x" + Integer.toHexString(tag));
+            };
+        }
+
+        private List<Object> readArray(int depth) {
+            requireFieldTableDepth(depth);
+            int length = readLengthPrefixedSize("field array");
+            int end = position + length;
+            List<Object> values = new ArrayList<>();
+            while (position < end) {
+                int tag = readOctet();
+                values.add(readFieldValue(tag, depth));
+            }
+            if (position != end) {
+                throw new IllegalArgumentException("field-array length does not end on an entry boundary");
+            }
+            return values;
         }
 
         private boolean readBoolean() {
@@ -610,6 +774,135 @@ public final class AmqpCommandCodec {
             end--;
         }
         return new String(bytes, 0, end, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Deep equality for decoded AMQP field tables. {@code byte[]} ('x') values have
+     * identity equality in {@code Map.equals}, which would make two identical decoded
+     * declarations compare unequal; arrays, lists and nested tables are compared by
+     * content instead.
+     */
+    public static boolean fieldTableEquals(Map<String, ?> left, Map<String, ?> right) {
+        if (left == right) {
+            return true;
+        }
+        if (left == null || right == null || left.size() != right.size()) {
+            return false;
+        }
+        for (Map.Entry<String, ?> entry : left.entrySet()) {
+            if (!right.containsKey(entry.getKey())
+                    || !fieldValueEquals(entry.getValue(), right.get(entry.getKey()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Content-based hash companion for {@link #fieldTableEquals(Map, Map)}. */
+    public static int fieldTableHash(Map<String, ?> table) {
+        int hash = 0;
+        for (Map.Entry<String, ?> entry : table.entrySet()) {
+            hash += entry.getKey().hashCode() ^ fieldValueHash(entry.getValue());
+        }
+        return hash;
+    }
+
+    private static boolean fieldValueEquals(Object left, Object right) {
+        if (left == right) {
+            return true;
+        }
+        if (left == null || right == null) {
+            return false;
+        }
+        byte[] leftBytes = byteArrayValue(left);
+        byte[] rightBytes = byteArrayValue(right);
+        if (leftBytes != null || rightBytes != null) {
+            return leftBytes != null && rightBytes != null
+                    && java.util.Arrays.equals(leftBytes, rightBytes);
+        }
+        if (isIntegralNumber(left) && isIntegralNumber(right)) {
+            return ((Number) left).longValue() == ((Number) right).longValue();
+        }
+        if (isFloatingNumber(left) && isFloatingNumber(right)) {
+            return Double.compare(((Number) left).doubleValue(),
+                    ((Number) right).doubleValue()) == 0;
+        }
+        if (left instanceof List<?> leftList && right instanceof List<?> rightList) {
+            if (leftList.size() != rightList.size()) {
+                return false;
+            }
+            for (int index = 0; index < leftList.size(); index++) {
+                if (!fieldValueEquals(leftList.get(index), rightList.get(index))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (left instanceof Map<?, ?> leftMap && right instanceof Map<?, ?> rightMap) {
+            if (leftMap.size() != rightMap.size()) {
+                return false;
+            }
+            for (Map.Entry<?, ?> entry : leftMap.entrySet()) {
+                if (!rightMap.containsKey(entry.getKey())
+                        || !fieldValueEquals(entry.getValue(), rightMap.get(entry.getKey()))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return left.equals(right);
+    }
+
+    private static int fieldValueHash(Object value) {
+        if (value == null) {
+            return 0;
+        }
+        if (value instanceof byte[] bytes) {
+            return java.util.Arrays.hashCode(bytes);
+        }
+        if (value instanceof AmqpBytes bytes) {
+            return bytes.hashCode();
+        }
+        if (isIntegralNumber(value)) {
+            return Long.hashCode(((Number) value).longValue());
+        }
+        if (isFloatingNumber(value)) {
+            return Double.hashCode(((Number) value).doubleValue());
+        }
+        if (value instanceof List<?> list) {
+            int hash = 1;
+            for (Object item : list) {
+                hash = 31 * hash + fieldValueHash(item);
+            }
+            return hash;
+        }
+        if (value instanceof Map<?, ?> map) {
+            int hash = 0;
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                hash += entry.getKey().hashCode() ^ fieldValueHash(entry.getValue());
+            }
+            return hash;
+        }
+        return value.hashCode();
+    }
+
+    private static byte[] byteArrayValue(Object value) {
+        if (value instanceof byte[] bytes) {
+            return bytes;
+        }
+        if (value instanceof AmqpBytes bytes) {
+            return bytes.bytes();
+        }
+        return null;
+    }
+
+    private static boolean isIntegralNumber(Object value) {
+        return value instanceof Byte || value instanceof Short
+                || value instanceof Integer || value instanceof Long;
+    }
+
+    private static boolean isFloatingNumber(Object value) {
+        return value instanceof Float || value instanceof Double;
     }
 
     private static void requireFieldTableDepth(int depth) {

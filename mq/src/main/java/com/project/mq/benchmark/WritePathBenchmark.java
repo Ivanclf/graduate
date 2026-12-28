@@ -12,8 +12,10 @@ import java.io.BufferedWriter;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -116,52 +118,93 @@ public final class WritePathBenchmark {
         StringBuilder summaryCsv = new StringBuilder(SUMMARY_HEADER).append('\n');
         System.out.printf(Locale.ROOT, "T06 benchmark label=%s rounds=%d appendsPerProducer=%d bodyBytes=%d%n",
                 label, rounds, appendsPerProducer, BODY_BYTES);
-        try (BufferedWriter latencySamples = Files.newBufferedWriter(
-                outputDirectory.resolve("latency-samples.csv"), StandardCharsets.UTF_8)) {
-            latencySamples.write("strategy,parameter,round,latency_index,latency_ns");
-            latencySamples.newLine();
-            for (Variant variant : VARIANTS) {
-                Path warmupDirectory = session.resolve("warmup-" + variant.id());
-                RunResult warmup = execute(warmupDirectory, variant, appendsPerProducer, message);
-                verifyRecovered(warmupDirectory, warmup, message);
-                deleteRecursively(warmupDirectory);
-                LatencyStatistics warmStats = LatencyStatistics.of(warmup.latenciesNs);
-                System.out.printf(Locale.ROOT,
-                        "WARMUP strategy=%s parameter=%d messages=%d fsync=%d throughput_msg_s=%.1f p99_ms=%.4f%n",
-                        variant.strategy(), variant.parameter, warmup.messages, warmup.fsyncCalls,
-                        throughput(warmup), warmStats.p99Ms());
-
-                List<RoundRow> rows = new ArrayList<>();
-                for (int round = 1; round <= rounds; round++) {
-                    Path roundDirectory = session.resolve(variant.id() + "-round-" + round);
-                    RunResult result = execute(roundDirectory, variant, appendsPerProducer, message);
-                    verifyRecovered(roundDirectory, result, message);
-                    deleteRecursively(roundDirectory);
-                    LatencyStatistics statistics = LatencyStatistics.of(result.latenciesNs);
-                    RoundRow row = new RoundRow(round, result, statistics, throughput(result));
-                    rows.add(row);
-                    rawCsv.append(rawRow(row)).append('\n');
-                    writeLatencySamples(latencySamples, variant, round, result.latenciesNs);
+        Path samplesTemp = Files.createTempFile(outputDirectory, "latency-samples.", ".tmp");
+        Path rawTemp = null;
+        Path summaryTemp = null;
+        Path metadataTemp = null;
+        try {
+            try (BufferedWriter latencySamples = Files.newBufferedWriter(samplesTemp, StandardCharsets.UTF_8)) {
+                latencySamples.write("strategy,parameter,round,latency_index,latency_ns");
+                latencySamples.newLine();
+                for (Variant variant : VARIANTS) {
+                    Path warmupDirectory = session.resolve("warmup-" + variant.id());
+                    RunResult warmup = execute(warmupDirectory, variant, appendsPerProducer, message);
+                    verifyRecovered(warmupDirectory, warmup, message);
+                    deleteRecursively(warmupDirectory);
+                    LatencyStatistics warmStats = LatencyStatistics.of(warmup.latenciesNs);
                     System.out.printf(Locale.ROOT,
-                            "ROUND strategy=%s parameter=%d round=%d messages=%d fsync=%d "
-                                    + "throughput_msg_s=%.1f p50_ms=%.4f p99_ms=%.4f max_ms=%.4f%n",
-                            variant.strategy(), variant.parameter, round, result.messages, result.fsyncCalls,
-                            row.throughput, statistics.p50Ms(), statistics.p99Ms(), statistics.maxMs());
+                            "WARMUP strategy=%s parameter=%d messages=%d fsync=%d throughput_msg_s=%.1f p99_ms=%.4f%n",
+                            variant.strategy(), variant.parameter, warmup.messages, warmup.fsyncCalls,
+                            throughput(warmup), warmStats.p99Ms());
+
+                    List<RoundRow> rows = new ArrayList<>();
+                    for (int round = 1; round <= rounds; round++) {
+                        Path roundDirectory = session.resolve(variant.id() + "-round-" + round);
+                        RunResult result = execute(roundDirectory, variant, appendsPerProducer, message);
+                        verifyRecovered(roundDirectory, result, message);
+                        deleteRecursively(roundDirectory);
+                        LatencyStatistics statistics = LatencyStatistics.of(result.latenciesNs);
+                        RoundRow row = new RoundRow(round, result, statistics, throughput(result));
+                        rows.add(row);
+                        rawCsv.append(rawRow(row)).append('\n');
+                        writeLatencySamples(latencySamples, variant, round, result.latenciesNs);
+                        System.out.printf(Locale.ROOT,
+                                "ROUND strategy=%s parameter=%d round=%d messages=%d fsync=%d "
+                                        + "throughput_msg_s=%.1f p50_ms=%.4f p99_ms=%.4f max_ms=%.4f%n",
+                                variant.strategy(), variant.parameter, round, result.messages, result.fsyncCalls,
+                                row.throughput, statistics.p50Ms(), statistics.p99Ms(), statistics.maxMs());
+                    }
+                    summaryCsv.append(summaryRow(variant, rows)).append('\n');
                 }
-                summaryCsv.append(summaryRow(variant, rows)).append('\n');
             }
 
-            Files.writeString(outputDirectory.resolve("raw-rounds.csv"), rawCsv);
-            Files.writeString(outputDirectory.resolve("summary.csv"), summaryCsv);
-            Files.writeString(outputDirectory.resolve("metadata.txt"), metadata(label, rounds, appendsPerProducer));
+            // Publish the whole generation only after every variant and round succeeded;
+            // a failed rerun must leave the previous complete set intact instead of mixing
+            // a truncated samples file with stale raw/summary/metadata files.
+            rawTemp = Files.createTempFile(outputDirectory, "raw-rounds.", ".tmp");
+            Files.writeString(rawTemp, rawCsv);
+            summaryTemp = Files.createTempFile(outputDirectory, "summary.", ".tmp");
+            Files.writeString(summaryTemp, summaryCsv);
+            metadataTemp = Files.createTempFile(outputDirectory, "metadata.", ".tmp");
+            Files.writeString(metadataTemp, metadata(label, rounds, appendsPerProducer));
+            publishReplacing(samplesTemp, outputDirectory.resolve("latency-samples.csv"));
+            samplesTemp = null;
+            publishReplacing(rawTemp, outputDirectory.resolve("raw-rounds.csv"));
+            rawTemp = null;
+            publishReplacing(summaryTemp, outputDirectory.resolve("summary.csv"));
+            summaryTemp = null;
+            publishReplacing(metadataTemp, outputDirectory.resolve("metadata.txt"));
+            metadataTemp = null;
             System.out.println("SUMMARY_BEGIN");
             System.out.print(summaryCsv);
             System.out.println("SUMMARY_END");
         } finally {
+            deleteQuietly(samplesTemp);
+            deleteQuietly(rawTemp);
+            deleteQuietly(summaryTemp);
+            deleteQuietly(metadataTemp);
             deleteRecursively(session);
             if (!rootExisted) {
                 Files.deleteIfExists(dataDirectory);
             }
+        }
+    }
+
+    private static void publishReplacing(Path temporary, Path target) throws IOException {
+        try {
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException unsupported) {
+            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static void deleteQuietly(Path path) {
+        if (path == null) return;
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException ignored) {
+            // Best-effort temp cleanup; the primary failure is already propagating.
         }
     }
 
@@ -559,12 +602,24 @@ public final class WritePathBenchmark {
             command[0] = "git";
             System.arraycopy(arguments, 0, command, 1, arguments.length);
             Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            // Reading only after waitFor deadlocks when git output fills the OS pipe.
+            java.util.concurrent.FutureTask<byte[]> reader = new java.util.concurrent.FutureTask<>(
+                    () -> process.getInputStream().readAllBytes());
+            Thread readerThread = new Thread(reader, "t06-git-output-reader");
+            readerThread.setDaemon(true);
+            readerThread.start();
             if (!process.waitFor(5, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 process.waitFor(1, TimeUnit.SECONDS);
                 return null;
             }
-            byte[] output = process.getInputStream().readAllBytes();
+            byte[] output;
+            try {
+                output = reader.get(1, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException unreadable) {
+                process.destroyForcibly();
+                return null;
+            }
             if (process.exitValue() != 0) {
                 return null;
             }

@@ -28,12 +28,16 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -63,36 +67,100 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private final AmqpServerProperties properties;
     private final LongSupplier clock;
     private final AmqpBroker broker;
+    private final java.util.concurrent.Executor cleanupExecutor;
     private final Map<Integer, AmqpBroker.ChannelSession> channels = new LinkedHashMap<>();
 
-    private State state = State.AWAIT_PROTOCOL_HEADER;
+    private volatile State state = State.AWAIT_PROTOCOL_HEADER;
     private int negotiatedChannelMax;
     private volatile int negotiatedFrameMax;
     private int heartbeatSeconds;
     private volatile long lastInboundNanos;
     private volatile long lastOutboundNanos;
-    private ScheduledFuture<?> heartbeatTask;
-    private ScheduledFuture<?> closeOkTimeout;
-    private ScheduledFuture<?> handshakeTimeoutTask;
-    private ScheduledFuture<?> readPauseTimeout;
+    private volatile ScheduledFuture<?> heartbeatTask;
+    private volatile ScheduledFuture<?> closeOkTimeout;
+    private volatile ScheduledFuture<?> handshakeTimeoutTask;
+    private volatile ScheduledFuture<?> readPauseTimeout;
+    private volatile boolean pauseRequested;
+    private volatile boolean admissionPaused;
+    private volatile boolean transportClosed;
+    private volatile ChannelHandlerContext handlerContext;
+    // Channels with an unresolved mandatory return write. AMQP return/confirm order
+    // is per channel, so only that channel's later frames must wait behind the return;
+    // other channels on the same TCP connection keep making progress.
+    private final java.util.Set<Integer> returningChannels =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.ConcurrentLinkedDeque<CommandAdmission.Request> pausedFrames =
+            new java.util.concurrent.ConcurrentLinkedDeque<>();
+    private final AtomicLong pendingOutput = new AtomicLong();
+    private static final long OUTPUT_LIMIT = 256L << 10;
+    private static final long OUTPUT_LOW_WATERMARK = OUTPUT_LIMIT / 2;
+    private final AtomicBoolean outputPaused = new AtomicBoolean();
+    private final Object outputStateLock = new Object();
+    private ScheduledFuture<?> groupTimer;
+    private AmqpBroker.ChannelSession grouped;
+    private AmqpBroker.GroupTimer timerKey;
+    private final Object outboundLock = new Object();
+    private final AtomicBoolean outboundFailure = new AtomicBoolean();
+    private final Object readStateLock = new Object();
+    private final Map<Integer, ContentDeadline> contentDeadlines = new HashMap<>();
+    private volatile ScheduledFuture<?> contentTimeoutTask;
+    private volatile long contentTimeoutDueNanos = Long.MAX_VALUE;
+    private volatile boolean contentClockPaused;
+    private volatile long contentPausedAtNanos;
 
     AmqpConnectionHandler(AmqpServerProperties properties) {
-        this(properties, System::nanoTime, new AmqpBroker(properties));
+        this(properties, System::nanoTime, new AmqpBroker(properties), Runnable::run);
     }
 
     AmqpConnectionHandler(AmqpServerProperties properties, LongSupplier clock) {
-        this(properties, clock, new AmqpBroker(properties));
+        this(properties, clock, new AmqpBroker(properties), Runnable::run);
     }
 
     AmqpConnectionHandler(AmqpServerProperties properties, LongSupplier clock, AmqpBroker broker) {
+        this(properties, clock, broker, Runnable::run);
+    }
+
+    AmqpConnectionHandler(AmqpServerProperties properties, LongSupplier clock, AmqpBroker broker,
+                          java.util.concurrent.Executor cleanupExecutor) {
         this.properties = Objects.requireNonNull(properties, "properties");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.broker = Objects.requireNonNull(broker, "broker");
+        this.cleanupExecutor = Objects.requireNonNull(cleanupExecutor, "cleanupExecutor");
         this.negotiatedChannelMax = properties.getChannelMax();
         this.negotiatedFrameMax = properties.getFrameMax();
         long now = clock.getAsLong();
         this.lastInboundNanos = now;
         this.lastOutboundNanos = now;
+    }
+
+    @Override
+    public void handlerAdded(ChannelHandlerContext context) {
+        handlerContext = context;
+        // The command executor can reject channelInactive under saturation/shutdown. The
+        // close future fires on the I/O thread independently of that executor, so it is the
+        // reliable place to release broker sessions and admission credits exactly once
+        // (connectionClosed and request.release are idempotent with channelInactive).
+        context.channel().closeFuture().addListener(ignored -> {
+            // Only non-blocking, idempotent cleanup may run on the shared I/O thread.
+            // Broker cleanup can wait for the state lock held during an fsync, so hand it
+            // to the cleanup executor while marking the transport closed immediately.
+            transportClosed = true;
+            if (state != State.CLOSED) {
+                state = State.CLOSED;
+            }
+            CommandAdmission.Request pending;
+            while ((pending = pausedFrames.pollFirst()) != null) {
+                pending.release().run();
+            }
+            runCleanup(() -> {
+                try {
+                    broker.connectionClosed(connectionId);
+                } catch (RuntimeException failure) {
+                    LOG.warn("connection={} close-listener cleanup failed", connectionId, failure);
+                }
+            });
+        });
+        if (admissionPaused) scheduleReadState(context);
     }
 
     @Override
@@ -103,6 +171,17 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         LOG.debug("connection={} active remote={}", connectionId, context.channel().remoteAddress());
         startHandshakeTimeout(context);
         context.fireChannelActive();
+    }
+
+    void ensureHandshakeTimeout(ChannelHandlerContext context) {
+        startHandshakeTimeout(context);
+    }
+
+    void requestWritabilityResume() {
+        ChannelHandlerContext context = handlerContext;
+        if (context != null) {
+            executeConnectionTask(context, () -> resumeOutput(context));
+        }
     }
 
     @Override
@@ -118,7 +197,17 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         cancelHandshakeTimeout();
         cancelCloseOkTimeout();
         cancelReadPauseTimeout();
+        cancelContentTimeout();
+        contentDeadlines.clear();
+        contentClockPaused = false;
+        pauseRequested = false;
+        returningChannels.clear();
+        CommandAdmission.Request pending;
+        while ((pending = pausedFrames.pollFirst()) != null) {
+            pending.release().run();
+        }
         state = nextState;
+        cancelGroupTimer();
         channels.clear();
         try {
             broker.connectionClosed(connectionId);
@@ -130,6 +219,226 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
     @Override
     protected void channelRead0(ChannelHandlerContext context, Object message) {
+        if (outboundFailure.get() || transportClosed || state == State.CLOSED) {
+            if (message instanceof CommandAdmission.Request request) {
+                request.release().run();
+            } else {
+                io.netty.util.ReferenceCountUtil.release(message);
+            }
+            return;
+        }
+        if (message instanceof CommandAdmission.Request request) {
+            if (mustQueueInbound(request.message())) {
+                pausedFrames.addLast(request);
+                return;
+            }
+            try {
+                if (context.channel().isActive()) dispatch(context, request.message());
+            } finally {
+                request.release().run();
+            }
+        } else if (mustQueueInbound(message)) {
+            pausedFrames.addLast(new CommandAdmission.Request(message, () -> {}));
+        } else {
+            dispatch(context, message);
+        }
+    }
+
+    /**
+     * A return-write fence is per channel. Only connection-level holds (outbound pressure
+     * or a broker-paused publish and its suffix) require every later frame to queue;
+     * otherwise frames for another channel may pass a return-blocked channel.
+     */
+    private boolean mustQueueInbound(Object message) {
+        if (outputPaused.get() || isReturning(message)) {
+            return true;
+        }
+        if (pauseRequested && isPublish(message)) {
+            return true;
+        }
+        if (pausedFrames.isEmpty()) {
+            return false;
+        }
+        for (CommandAdmission.Request queued : pausedFrames) {
+            if (!isReturning(queued.message())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasHeldPublish() {
+        for (CommandAdmission.Request queued : pausedFrames) {
+            if (isPublish(queued.message())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isPublish(Object message) {
+        if (!(message instanceof AmqpFrame frame) || frame.type() != AmqpFrameType.METHOD
+                || frame.payloadSize() < 4) return false;
+        return frame.payloadUnsignedByte(0) == 0
+                && frame.payloadUnsignedByte(1) == AmqpMethod.BASIC_PUBLISH.classId()
+                && frame.payloadUnsignedByte(2) == 0
+                && frame.payloadUnsignedByte(3) == AmqpMethod.BASIC_PUBLISH.methodId();
+    }
+
+    private boolean isReturning(Object message) {
+        return message instanceof AmqpFrame frame && returningChannels.contains(frame.channel());
+    }
+
+    @Override
+    public void channelReadComplete(ChannelHandlerContext context) {
+        readUntilPublish(context);
+        context.fireChannelReadComplete();
+    }
+
+    // Auto-read is off under pressure. Permit one bounded read at a time until
+    // the first publish, then hold that method and its suffix in original order.
+    private void readUntilPublish(ChannelHandlerContext context) {
+        if (pauseRequested && !outputPaused.get() && !admissionPaused
+                && !hasHeldPublish() && state == State.OPEN
+                && context.channel().isActive() && !context.channel().config().isAutoRead()) {
+            context.read();
+        }
+    }
+
+    void requestReadPause(ChannelHandlerContext context, boolean paused) {
+        // Broker serializes requests. Even a task queued before a later resume
+        // reads the latest desired state on the same connection executor.
+        pauseRequested = paused;
+        if (paused) pauseAutoReadImmediately(context);
+        executeConnectionTask(context, () -> applyReadState(context));
+    }
+
+    /**
+     * The admission guard owns command-count/byte pressure and replays its own held
+     * frames. This flag participates in the same read gate as broker backpressure and
+     * outbound backpressure so one pause cannot accidentally undo another.
+     */
+    void requestAdmissionPause(boolean paused) {
+        admissionPaused = paused;
+        ChannelHandlerContext context = handlerContext;
+        if (context != null) {
+            // Admission frames are already being read on the I/O thread. Stop socket
+            // reads immediately instead of waiting behind a busy command executor.
+            if (paused) pauseAutoReadImmediately(context);
+            scheduleReadState(context);
+        }
+    }
+
+    private void applyReadState(ChannelHandlerContext context) {
+        io.netty.channel.Channel channel = context.channel();
+        if (!channel.isActive()) return;
+        boolean paused;
+        boolean autoReadChanged;
+        synchronized (readStateLock) {
+            paused = readsPaused();
+            autoReadChanged = channel.config().isAutoRead() != !paused;
+            if (autoReadChanged) {
+                channel.config().setAutoRead(!paused);
+            }
+        }
+        AmqpFrameDecoder decoder = context.pipeline().get(AmqpFrameDecoder.class);
+        if (decoder != null) {
+            decoder.setReadPaused(paused);
+        }
+        if (paused) {
+            pauseContentClock();
+            drainPaused(context);
+            readUntilPublish(context);
+            if (readPauseTimeout == null) scheduleReadPauseTimeout(context);
+        } else {
+            // Resume the content clock before draining held frames. A basic.publish that
+            // was held during the pause creates its deadline when dispatched; resuming the
+            // clock afterwards would add the completed pause duration to that brand-new
+            // deadline a second time.
+            resumeContentClock(context);
+            cancelReadPauseTimeout();
+            if (autoReadChanged) {
+                // Time spent intentionally not reading must not count as a missed client
+                // heartbeat as soon as the connection is allowed to make progress again.
+                lastInboundNanos = clock.getAsLong();
+                channel.read();
+            }
+            drainPaused(context);
+        }
+    }
+
+    private boolean readsPaused() {
+        // Once a connection is closing, its only required inbound frame is close-ok (or a
+        // simultaneous close). Server-imposed read pauses must not hide that handshake.
+        if (state == State.CLOSING || state == State.CLOSED) return false;
+        return pauseRequested || outputPaused.get() || admissionPaused;
+    }
+
+    /**
+     * Pause socket reads immediately from whichever thread observed pressure. All
+     * auto-read mutations share this lock, so a resume task computed from stale flags
+     * cannot race past an already-registered pause.
+     */
+    private void pauseAutoReadImmediately(ChannelHandlerContext context) {
+        synchronized (readStateLock) {
+            if (context.channel().isActive() && readsPaused()) {
+                context.channel().config().setAutoRead(false);
+            }
+        }
+    }
+
+    private void scheduleReadPauseTimeout(ChannelHandlerContext context) {
+        io.netty.channel.Channel channel = context.channel();
+        readPauseTimeout = context.executor().schedule(() -> {
+            readPauseTimeout = null;
+            if (channel.isActive() && !channel.config().isAutoRead()) {
+                // autoRead is cleared only while reads are server-paused; if it is still
+                // off after the deadline, a resume was lost and the slot must be released.
+                LOG.warn("connection={} remained read-paused for {} ms; closing to release "
+                                + "transport resources", connectionId,
+                        properties.getMaxReadPause().toMillis());
+                channel.close();
+            }
+        }, properties.getMaxReadPause().toNanos(), TimeUnit.NANOSECONDS);
+    }
+
+    private void drainPaused(ChannelHandlerContext context) {
+        while (!outputPaused.get()) {
+            CommandAdmission.Request request = null;
+            for (CommandAdmission.Request queued : pausedFrames) {
+                if (pauseRequested && isPublish(queued.message())) return;
+                if (isReturning(queued.message())) continue;
+                request = queued;
+                break;
+            }
+            if (request == null) return;
+            if (!pausedFrames.removeFirstOccurrence(request)) continue;
+            try {
+                if (context.channel().isActive()) dispatch(context, request.message());
+            } finally {
+                request.release().run();
+            }
+        }
+    }
+
+    @Override
+    public void channelWritabilityChanged(ChannelHandlerContext context) {
+        resumeOutput(context);
+        context.fireChannelWritabilityChanged();
+    }
+
+    private void resumeOutput(ChannelHandlerContext context) {
+        if (context.channel().isWritable() && pendingOutput.get() < OUTPUT_LIMIT
+                && !outputPaused.get()) {
+            for (var session : List.copyOf(channels.values())) broker.writable(session);
+        }
+    }
+
+    void noteInbound() {
+        lastInboundNanos = clock.getAsLong();
+    }
+
+    private void dispatch(ChannelHandlerContext context, Object message) {
         try {
             if (message instanceof AmqpProtocolHeader header) {
                 onProtocolHeader(context, header);
@@ -158,11 +467,14 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         if (!header.isSupported()) {
             state = State.CLOSED;
             cancelHandshakeTimeout();
+            scheduleForcedClose(context, "protocol negotiation response did not complete");
             lastOutboundNanos = clock.getAsLong();
             LOG.debug("connection={} SEND protocol-header AMQP 0-9-1 (advertised after unsupported greeting)",
                     connectionId);
-            context.writeAndFlush(Unpooled.wrappedBuffer(AmqpProtocolHeader.AMQP_0_9_1.wireBytes()))
-                    .addListener(ChannelFutureListener.CLOSE);
+            byte[] response = AmqpProtocolHeader.AMQP_0_9_1.wireBytes();
+            ChannelFuture written = accountOutput(context,
+                    context.writeAndFlush(Unpooled.wrappedBuffer(response)), response.length);
+            written.addListener(ChannelFutureListener.CLOSE);
             return;
         }
         state = State.AWAIT_START_OK;
@@ -196,18 +508,23 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                 throw AmqpProtocolException.unexpectedFrame(
                         "Unexpected " + frame.type() + " frame in state " + state, 0, 0);
             }
-            handleContentFrame(frame);
+            if (grouped != null && grouped.number() != frame.channel()) flushGroup();
+            handleContentFrame(context, frame);
+            if (properties.getConfirmBatchCount() > 1) updateGroupTimer(context, channels.get(frame.channel()));
             return;
         }
 
         AmqpCommand command = AmqpCommandCodec.decode(frame);
+        if (grouped != null && (!(command instanceof AmqpCommand.BasicPublish publish)
+                || grouped.number() != command.channel() || !timerKey.route().equals(publish.routingKey())
+                || System.nanoTime() - timerKey.deadline() >= 0)) flushGroup();
         LOG.debug("connection={} RECV {} channel={}", connectionId,
                 command.method().amqpName(), command.channel());
         AmqpBroker.ChannelSession session = command.channel() == 0
                 ? null : channels.get(command.channel());
         if (session != null && session.isClosing()) {
             if (command instanceof AmqpCommand.ChannelCloseOk closeOk) {
-                finishChannelClose(session, closeOk);
+                finishChannelClose(context, session, closeOk);
             } else if (command instanceof AmqpCommand.ChannelClose close) {
                 // Both sides may send channel.close concurrently. Each must answer the
                 // peer's close with close-ok; the channel stays closing until our own
@@ -232,7 +549,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             return;
         }
         if (command instanceof AmqpCommand.ChannelCloseOk closeOk) {
-            finishChannelClose(session, closeOk);
+            finishChannelClose(context, session, closeOk);
             return;
         }
         switch (command) {
@@ -261,7 +578,37 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
     }
 
-    private void handleContentFrame(AmqpFrame frame) {
+    private void cancelGroupTimer() {
+        ScheduledFuture<?> task = groupTimer;
+        groupTimer = null;
+        cancelFuture(task);
+        grouped = null;
+        timerKey = null;
+    }
+
+    private void flushGroup() {
+        var session = grouped;
+        cancelGroupTimer();
+        if (session != null) broker.flushGroup(session);
+    }
+
+    private void updateGroupTimer(ChannelHandlerContext context, AmqpBroker.ChannelSession session) {
+        var key = session.groupTimer();
+        if (grouped == session && timerKey == key) return;
+        cancelGroupTimer();
+        if (key == null) return;
+        grouped = session;
+        timerKey = key;
+        groupTimer = context.executor().schedule(() -> {
+            try {
+                flushGroup();
+            } catch (RuntimeException error) {
+                exceptionCaught(context, error);
+            }
+        }, Math.max(0, key.deadline() - System.nanoTime()), TimeUnit.NANOSECONDS);
+    }
+
+    private void handleContentFrame(ChannelHandlerContext context, AmqpFrame frame) {
         AmqpBroker.ChannelSession session = channels.get(frame.channel());
         if (session == null) {
             throw AmqpProtocolException.unexpectedFrame(
@@ -278,9 +625,16 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                         "Unexpected content HEADER on channel " + frame.channel(), 0, 0);
             }
             AmqpContentHeader header = AmqpContentHeader.decode(frame);
+            if (header.hasDeliveryMode() && header.deliveryMode() != 1 && header.deliveryMode() != 2) {
+                throw AmqpChannelException.preconditionFailed(
+                        "basic.publish delivery-mode must be 1 (transient) or 2 (persistent), got "
+                                + header.deliveryMode(),
+                        frame.channel(), AmqpMethod.BASIC_PUBLISH);
+            }
             LOG.debug("connection={} RECV content-header channel={} payloadSize={} bodySize={}",
                     connectionId, frame.channel(), frame.payloadSize(), header.bodySize());
             broker.receiveHeader(session, header);
+            noteContentProgress(context, session);
             return;
         }
         if (frame.type() == AmqpFrameType.BODY) {
@@ -290,7 +644,17 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             }
             LOG.debug("connection={} RECV content-body channel={} payloadSize={}",
                     connectionId, frame.channel(), frame.payloadSize());
-            broker.receiveBody(session, frame.payload());
+            if (properties.isReuseInboundBody() || session.retainsInboundFrames()) {
+                broker.receiveBodyFrame(session, frame);
+            } else {
+                // frame.payload() already produced a private copy; transfer its ownership
+                // to the broker instead of cloning it a second time in a new AmqpFrame.
+                broker.receiveBodyFrame(session,
+                        AmqpFrame.fromOwnedPayload(AmqpFrameType.BODY, frame.channel(), frame.payload()));
+            }
+            if (frame.payloadSize() > 0) {
+                noteContentProgress(context, session);
+            }
             return;
         }
         throw AmqpProtocolException.unexpectedFrame(
@@ -368,6 +732,10 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
     private void handleChannelOpen(ChannelHandlerContext context, AmqpCommand.ChannelOpen open) {
         requireState(State.OPEN, open.method());
+        if (open.channel() == 0) {
+            throw AmqpProtocolException.channelError("channel.open must use a nonzero channel",
+                    AmqpMethod.CHANNEL_OPEN.classId(), AmqpMethod.CHANNEL_OPEN.methodId());
+        }
         if (open.channel() > negotiatedChannelMax) {
             throw AmqpProtocolException.channelError("channel " + open.channel()
                             + " exceeds negotiated channel-max " + negotiatedChannelMax,
@@ -379,6 +747,13 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
         AmqpBroker.ChannelSession session = broker.openChannel(connectionId, open.channel(),
                 new ChannelSink(context, open.channel()));
+        if (outboundFailure.get() || transportClosed || state != State.OPEN) {
+            // A concurrent outbound failure may have closed the connection while the broker
+            // lock was being acquired; never publish a channel that cleanup already missed.
+            broker.releaseChannel(session);
+            broker.forgetChannel(session);
+            return;
+        }
         channels.put(open.channel(), session);
         send(context, new AmqpCommand.ChannelOpenOk(open.channel(), ""));
     }
@@ -390,18 +765,21 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             throw AmqpProtocolException.channelError("channel " + close.channel() + " is not open",
                     AmqpMethod.CHANNEL_CLOSE.classId(), AmqpMethod.CHANNEL_CLOSE.methodId());
         }
+        forgetContentDeadline(context, close.channel());
         broker.releaseChannel(session);
         broker.forgetChannel(session);
         send(context, new AmqpCommand.ChannelCloseOk(close.channel()));
     }
 
-    private void finishChannelClose(AmqpBroker.ChannelSession session, AmqpCommand.ChannelCloseOk closeOk) {
+    private void finishChannelClose(ChannelHandlerContext context, AmqpBroker.ChannelSession session,
+                                    AmqpCommand.ChannelCloseOk closeOk) {
         if (session == null || !session.isClosing()) {
             throw AmqpProtocolException.commandInvalid(
                     "Unexpected channel.close-ok for channel " + closeOk.channel(),
                     closeOk.method().classId(), closeOk.method().methodId());
         }
         channels.remove(closeOk.channel());
+        forgetContentDeadline(context, closeOk.channel());
         broker.forgetChannel(session);
         LOG.debug("connection={} channel={} closed after channel.close-ok", connectionId,
                 closeOk.channel());
@@ -460,6 +838,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private void handlePublish(ChannelHandlerContext context, AmqpCommand.BasicPublish command) {
         AmqpBroker.ChannelSession session = requireOpenSession(command.channel(), command.method());
         broker.publishStart(session, command);
+        noteContentProgress(context, session);
     }
 
     private void handleGet(ChannelHandlerContext context, AmqpCommand.BasicGet command) {
@@ -491,6 +870,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         LOG.debug("connection={} RECV connection.close reply-code={} reply-text=\"{}\"",
                 connectionId, close.replyCode(), close.replyText());
         releaseConnection(State.CLOSED);
+        scheduleForcedClose(context, "connection.close-ok did not complete");
         send(context, new AmqpCommand.ConnectionCloseOk()).addListener(ChannelFutureListener.CLOSE);
     }
 
@@ -523,6 +903,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                     connectionId, close.replyCode());
             cancelCloseOkTimeout();
             state = State.CLOSED;
+            scheduleForcedClose(context, "simultaneous connection.close-ok did not complete");
             send(context, new AmqpCommand.ConnectionCloseOk()).addListener(ChannelFutureListener.CLOSE);
         } else {
             LOG.debug("connection={} DROP {} while awaiting connection.close-ok",
@@ -544,12 +925,86 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private ChannelFuture send(ChannelHandlerContext context, AmqpCommand command) {
         LOG.debug("connection={} SEND {} channel={}", connectionId,
                 command.method().amqpName(), command.channel());
-        return writeFrame(context, AmqpCommandCodec.encode(command));
+        synchronized (outboundLock) {
+            return writeFrameLocked(context, AmqpCommandCodec.encode(command), true);
+        }
     }
 
-    private ChannelFuture writeFrame(ChannelHandlerContext context, AmqpFrame frame) {
+    /** Account every outbound frame, rather than only content, against this connection's window. */
+    private ChannelFuture writeFrameLocked(ChannelHandlerContext context, AmqpFrame frame, boolean flush) {
         lastOutboundNanos = clock.getAsLong();
-        return context.writeAndFlush(frame);
+        ChannelFuture future = flush ? context.writeAndFlush(frame) : context.write(frame);
+        return accountOutput(context, future, frame.wireSize());
+    }
+
+    private ChannelFuture accountOutput(ChannelHandlerContext context, ChannelFuture future, long bytes) {
+        transitionOutput(context, bytes);
+        future.addListener(done -> transitionOutput(context, -bytes));
+        return future;
+    }
+
+    private void transitionOutput(ChannelHandlerContext context, long delta) {
+        boolean pause = false;
+        boolean resume = false;
+        synchronized (outputStateLock) {
+            long remaining = pendingOutput.addAndGet(delta);
+            if (remaining >= OUTPUT_LIMIT && outputPaused.compareAndSet(false, true)) {
+                pause = true;
+            } else if (remaining <= OUTPUT_LOW_WATERMARK && outputPaused.compareAndSet(true, false)) {
+                resume = true;
+            }
+        }
+        if (pause) {
+            pauseAutoReadImmediately(context);
+            scheduleReadState(context);
+        }
+        if (resume) scheduleOutputDrained(context);
+    }
+
+    private void scheduleReadState(ChannelHandlerContext context) {
+        executeConnectionTask(context, () -> applyReadState(context));
+    }
+
+    /**
+     * Runs transport bookkeeping on the connection executor. A rejection means the
+     * executor is saturated or shutting down; silently dropping the task could leave a
+     * connection permanently read-paused or leak delivery credits, so the transport is
+     * failed instead. Unexpected failures are routed through the normal error handler
+     * rather than disappearing inside an executor thread.
+     */
+    private void executeConnectionTask(ChannelHandlerContext context, Runnable task) {
+        try {
+            context.executor().execute(() -> {
+                try {
+                    task.run();
+                } catch (RuntimeException failure) {
+                    exceptionCaught(context, failure);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            outboundFailed(context, rejected);
+        }
+    }
+
+    /**
+     * Runs terminal cleanup on a small dedicated executor so broker session release and
+     * admission-credit release still happen when the bounded command executor rejects the
+     * channelInactive task. Falls back inline only when even the cleanup executor is shut
+     * down (server stopping).
+     */
+    private void runCleanup(Runnable task) {
+        try {
+            cleanupExecutor.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException stopping) {
+            task.run();
+        }
+    }
+
+    private void scheduleOutputDrained(ChannelHandlerContext context) {
+        executeConnectionTask(context, () -> {
+            applyReadState(context);
+            resumeOutput(context);
+        });
     }
 
     private void sendContent(ChannelHandlerContext context, int channel, byte[] headerPayload,
@@ -559,6 +1014,13 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
     private List<ChannelFuture> writeContent(ChannelHandlerContext context, int channel,
                                              byte[] headerPayload, byte[] body) {
+        synchronized (outboundLock) {
+            return writeContentLocked(context, channel, headerPayload, body);
+        }
+    }
+
+    private List<ChannelFuture> writeContentLocked(ChannelHandlerContext context, int channel,
+                                                   byte[] headerPayload, byte[] body) {
         if ((long) headerPayload.length + AmqpConstants.FRAME_OVERHEAD > negotiatedFrameMax) {
             throw new IllegalStateException("Outbound content header wire size "
                     + ((long) headerPayload.length + AmqpConstants.FRAME_OVERHEAD)
@@ -566,17 +1028,64 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
         LOG.debug("connection={} SEND content-header channel={} payloadSize={} bodySize={}",
                 connectionId, channel, headerPayload.length, body.length);
-        List<ChannelFuture> writes = new ArrayList<>(1 + (body.length + 1023) / 1024);
-        writes.add(writeFrame(context, new AmqpFrame(AmqpFrameType.HEADER, channel, headerPayload)));
         int maxPayload = negotiatedFrameMax - AmqpConstants.FRAME_OVERHEAD;
-        for (int offset = 0; offset < body.length; offset += maxPayload) {
-            int length = Math.min(maxPayload, body.length - offset);
-            byte[] fragment = Arrays.copyOfRange(body, offset, offset + length);
-            LOG.debug("connection={} SEND content-body channel={} payloadSize={}", connectionId,
-                    channel, fragment.length);
-            writes.add(writeFrame(context, new AmqpFrame(AmqpFrameType.BODY, channel, fragment)));
+        int fragments = body.length == 0 ? 0 : 1 + (body.length - 1) / maxPayload;
+        List<ChannelFuture> writes = new ArrayList<>(2);
+        lastOutboundNanos = clock.getAsLong();
+        try {
+            writes.add(context.write(new AmqpFrame(AmqpFrameType.HEADER, channel, headerPayload)));
+            if (body.length > 0) {
+                var chunks = new BodyChunks(channel, body, negotiatedFrameMax, properties.isDirectBodyEncoding());
+                if (fragments > 1 && context.pipeline().get(io.netty.handler.stream.ChunkedWriteHandler.class) != null) {
+                    // Netty resumes at the next writable edge. Later methods stay behind this entire body.
+                    writes.add(context.write(chunks));
+                } else {
+                    while (!chunks.isEndOfInput()) writes.add(context.write(chunks.readChunk(context.alloc())));
+                }
+            }
+        } finally {
+            context.flush();
         }
+        long bytes = (long) headerPayload.length + body.length + (1L + fragments) * AmqpConstants.FRAME_OVERHEAD;
+        accountOutput(context, writes.getLast(), bytes);
         return writes;
+    }
+
+    private static final class BodyChunks implements io.netty.handler.stream.ChunkedInput<Object> {
+        private final int channel;
+        private final byte[] body;
+        private final int frameMax;
+        private final boolean direct;
+        private int offset;
+
+        BodyChunks(int channel, byte[] body, int frameMax, boolean direct) {
+            this.channel = channel;
+            this.body = body;
+            this.frameMax = frameMax;
+            this.direct = direct;
+        }
+
+        @Override public long length() { return body.length; }
+        @Override public long progress() { return offset; }
+        @Override public boolean isEndOfInput() { return offset == body.length; }
+        @Override public void close() { }
+
+        @Override
+        public Object readChunk(ChannelHandlerContext context) {
+            return readChunk(context.alloc());
+        }
+
+        @Override
+        public Object readChunk(io.netty.buffer.ByteBufAllocator allocator) {
+            if (isEndOfInput()) return null;
+            int length = Math.min(frameMax - AmqpConstants.FRAME_OVERHEAD, body.length - offset);
+            Object chunk = direct
+                    ? AmqpFrameEncoder.encodeBody(allocator, channel, body, offset, length, frameMax)
+                    : AmqpFrame.fromOwnedPayload(AmqpFrameType.BODY, channel,
+                            Arrays.copyOfRange(body, offset, offset + length));
+            offset += length;
+            return chunk;
+        }
     }
 
     private final class ChannelSink implements AmqpBroker.Sink {
@@ -594,7 +1103,10 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                 throw new IllegalArgumentException("Broker command for channel " + command.channel()
                         + " sent through channel " + channel);
             }
-            AmqpConnectionHandler.this.send(context, command);
+            ChannelFuture future = AmqpConnectionHandler.this.send(context, command);
+            future.addListener(done -> {
+                if (!done.isSuccess()) outboundFailed(context, done.cause());
+            });
         }
 
         @Override
@@ -608,7 +1120,10 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                 throw new IllegalArgumentException("Broker command for channel " + command.channel()
                         + " sent through channel " + channel);
             }
-            return fence(List.of(AmqpConnectionHandler.this.send(context, command)));
+            // Delivery, get and return methods flush with their content.
+            synchronized (outboundLock) {
+                return fence(List.of(writeFrameLocked(context, AmqpCommandCodec.encode(command), false)));
+            }
         }
 
         @Override
@@ -617,8 +1132,67 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
 
         @Override
+        public AmqpBroker.WriteFence sendDelivery(AmqpCommand command, byte[] headerPayload, byte[] body) {
+            synchronized (outboundLock) {
+                return AmqpBroker.Sink.super.sendDelivery(command, headerPayload, body);
+            }
+        }
+
+        @Override
+        public AmqpBroker.WriteFence sendReturnTracked(AmqpCommand.BasicReturn returned,
+                                                       byte[] header, byte[] body) {
+            final AmqpBroker.WriteFence writes;
+            synchronized (outboundLock) {
+                writes = AmqpBroker.Sink.super.sendReturnTracked(returned, header, body);
+            }
+            return (success, failure) -> {
+                returningChannels.add(returned.channel());
+                try {
+                    writes.onComplete(() -> {
+                        try {
+                            success.run();
+                        } finally {
+                            returningChannels.remove(returned.channel());
+                            // A synchronous completion may be inside drainPaused. Never
+                            // recursively dispatch the next method under the broker lock.
+                            executeConnectionTask(context, () -> applyReadState(context));
+                        }
+                    }, error -> {
+                        try {
+                            failure.accept(error);
+                        } finally {
+                            returningChannels.remove(returned.channel());
+                            executeConnectionTask(context, () -> applyReadState(context));
+                        }
+                    });
+                } catch (RuntimeException registrationFailure) {
+                    returningChannels.remove(returned.channel());
+                    throw registrationFailure;
+                }
+                executeConnectionTask(context, () -> applyReadState(context));
+            };
+        }
+
+        @Override
+        public boolean defer(Runnable task) {
+            if (context.executor() == context.channel().eventLoop()) return false;
+            try {
+                context.executor().execute(task);
+                return true;
+            } catch (java.util.concurrent.RejectedExecutionException stopping) {
+                return false;
+            }
+        }
+
+        @Override
+        public boolean isWritable() {
+            return !outboundFailure.get() && context.channel().isWritable()
+                    && !outputPaused.get() && pendingOutput.get() < OUTPUT_LIMIT;
+        }
+
+        @Override
         public boolean isActive() {
-            return context.channel().isActive();
+            return !outboundFailure.get() && context.channel().isActive();
         }
 
         @Override
@@ -628,36 +1202,12 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
 
         @Override
         public void fail(Throwable cause) {
-            LOG.warn("connection={} closing after an outbound delivery failed: {}",
-                    connectionId, cause == null ? "unknown failure" : cause.getMessage());
-            context.close();
+            outboundFailed(context, cause);
         }
 
         @Override
         public void setReadsPaused(boolean paused) {
-            io.netty.channel.Channel channel = context.channel();
-            if (!channel.isActive() || channel.config().isAutoRead() == !paused) {
-                return;
-            }
-            channel.config().setAutoRead(!paused);
-            if (paused) {
-                cancelReadPauseTimeout();
-                readPauseTimeout = context.executor().schedule(() -> {
-                    readPauseTimeout = null;
-                    if (channel.isActive() && !channel.config().isAutoRead()) {
-                        LOG.warn("connection={} remained read-paused for {} ms; closing to release "
-                                        + "transport resources", connectionId,
-                                properties.getMaxReadPause().toMillis());
-                        channel.close();
-                    }
-                }, properties.getMaxReadPause().toNanos(), TimeUnit.NANOSECONDS);
-            } else {
-                cancelReadPauseTimeout();
-                // Time spent intentionally not reading must not count as a missed client
-                // heartbeat as soon as the connection is allowed to make progress again.
-                lastInboundNanos = clock.getAsLong();
-                channel.read();
-            }
+            requestReadPause(context, paused);
         }
 
         private AmqpBroker.WriteFence fence(List<ChannelFuture> writes) {
@@ -673,22 +1223,80 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                             firstFailure.compareAndSet(null, completed.cause());
                         }
                         if (remaining.decrementAndGet() == 0) {
+                            Throwable error = firstFailure.get();
+                            Runnable complete = () -> completeOutbound(success, failure, error, context);
                             try {
-                                Throwable error = firstFailure.get();
-                                if (error == null) {
-                                    success.run();
-                                } else {
-                                    failure.accept(error);
-                                }
+                                if (context.executor().inEventLoop()) complete.run();
+                                else context.executor().execute(complete);
                             } catch (RuntimeException callbackFailure) {
-                                LOG.warn("connection={} outbound completion callback failed",
-                                        connectionId, callbackFailure);
+                                // The completion bookkeeping could not be queued or threw:
+                                // release broker credits through the failure path and close
+                                // instead of leaving session state unreachable.
+                                failOutboundCompletion(failure, error, callbackFailure, context);
                             }
                         }
                     });
                 }
             };
         }
+
+        private void completeOutbound(Runnable success, java.util.function.Consumer<Throwable> failure,
+                                      Throwable error, ChannelHandlerContext context) {
+            try {
+                if (error == null) success.run();
+                else failure.accept(error);
+            } catch (RuntimeException | Error callbackFailure) {
+                // A callback that runs on the connection executor is not covered by the
+                // caller's try statement; an exception here would otherwise be logged by
+                // Netty and leave the session, delivery credits and pump state incomplete.
+                failOutboundCompletion(failure, error, callbackFailure, context);
+            }
+        }
+
+        private void failOutboundCompletion(java.util.function.Consumer<Throwable> failure,
+                                            Throwable error, Throwable callbackFailure,
+                                            ChannelHandlerContext context) {
+            LOG.warn("connection={} outbound completion callback failed",
+                    connectionId, callbackFailure);
+            if (error == null) {
+                runCleanup(() -> {
+                    try {
+                        failure.accept(callbackFailure);
+                    } catch (RuntimeException ignored) {
+                        LOG.debug("connection={} fallback failure callback failed",
+                                connectionId, ignored);
+                    }
+                });
+            }
+            outboundFailed(context, callbackFailure);
+        }
+    }
+
+    private void outboundFailed(ChannelHandlerContext context, Throwable cause) {
+        if (!outboundFailure.compareAndSet(false, true)) return;
+        LOG.warn("connection={} outbound write failed; closing transport: {}",
+                connectionId, cause == null ? "unknown failure" : cause.getMessage());
+        state = State.CLOSED;
+        cancelHeartbeat();
+        cancelHandshakeTimeout();
+        cancelCloseOkTimeout();
+        cancelReadPauseTimeout();
+        cancelContentTimeout();
+        context.close();
+        // channelInactive is delivered through the same command executor that may be
+        // saturated or shut down; release broker session state and admission credits here
+        // so a transport failure can never strand queues, consumers or global quota.
+        runCleanup(() -> {
+            CommandAdmission.Request pending;
+            while ((pending = pausedFrames.pollFirst()) != null) {
+                pending.release().run();
+            }
+            try {
+                broker.connectionClosed(connectionId);
+            } catch (RuntimeException failure) {
+                LOG.warn("connection={} terminal cleanup failed", connectionId, failure);
+            }
+        });
     }
 
     private void respondChannelError(ChannelHandlerContext context, AmqpChannelException error) {
@@ -705,7 +1313,13 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
         LOG.warn("connection={} channel={} error {} ({}): {}", connectionId, error.channel(),
                 error.replyName(), error.replyCode(), error.getMessage());
+        // A channel-level error may arrive while a confirm batch on this channel is still
+        // waiting for its timer. Those publishes are complete and already accepted; commit
+        // them before closing the channel so a later invalid publish cannot silently drop
+        // them without a log entry or a negative confirm.
+        broker.flushGroup(session);
         broker.releaseChannel(session);
+        forgetContentDeadline(context, error.channel());
         send(context, new AmqpCommand.ChannelClose(error.channel(), error.replyCode(),
                 error.replyText(), error.classId(), error.methodId()));
     }
@@ -719,13 +1333,10 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         LOG.warn("connection={} protocol error {} ({}): {}", connectionId,
                 error.replyName(), error.replyCode(), error.getMessage());
         releaseConnection(State.CLOSING);
+        scheduleForcedClose(context, "no connection.close-ok was received");
         send(context, new AmqpCommand.ConnectionClose(
                 error.replyCode(), error.replyText(), error.classId(), error.methodId()));
-        closeOkTimeout = context.executor().schedule(() -> {
-            LOG.debug("connection={} no connection.close-ok within {}s; closing socket",
-                    connectionId, CLOSE_OK_TIMEOUT_SECONDS);
-            context.close();
-        }, CLOSE_OK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        scheduleReadState(context);
     }
 
     private void respondFrameError(ChannelHandlerContext context, FrameProtocolException error) {
@@ -739,10 +1350,13 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             context.close();
             return;
         }
-        lastOutboundNanos = clock.getAsLong();
+        scheduleForcedClose(context, "frame-error close frame did not complete");
         LOG.debug("connection={} SEND connection.close channel=0 reply-code={} reply-name={}",
                 connectionId, error.replyCode(), error.replyName());
-        context.writeAndFlush(error.toConnectionCloseFrame()).addListener(ChannelFutureListener.CLOSE);
+        synchronized (outboundLock) {
+            writeFrameLocked(context, error.toConnectionCloseFrame(), true)
+                    .addListener(ChannelFutureListener.CLOSE);
+        }
     }
 
     @Override
@@ -814,6 +1428,193 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         return result;
     }
 
+    private void noteContentProgress(ChannelHandlerContext context, AmqpBroker.ChannelSession session) {
+        if (session == null) return;
+        if (state == State.OPEN && !session.isClosing() && session.isAwaitingContent()) {
+            long now = clock.getAsLong();
+            long timeout = properties.getPendingContentTimeout().toNanos();
+            long idleDeadline = addCapped(now, timeout);
+            ContentDeadline current = contentDeadlines.get(session.number());
+            boolean paused = contentClockPaused;
+            long absoluteDeadline;
+            long absoluteCreatedAt;
+            boolean absoluteWhilePaused;
+            if (current != null) {
+                absoluteDeadline = current.absoluteDeadlineNanos();
+                absoluteCreatedAt = current.absoluteCreatedAtNanos();
+                absoluteWhilePaused = current.absoluteCreatedWhilePaused();
+            } else {
+                absoluteDeadline = addCapped(now, Math.max(timeout,
+                        properties.getPendingContentMaxDuration().toNanos()));
+                absoluteCreatedAt = now;
+                absoluteWhilePaused = paused;
+            }
+            contentDeadlines.put(session.number(),
+                    new ContentDeadline(idleDeadline, absoluteDeadline, now, paused,
+                            absoluteCreatedAt, absoluteWhilePaused));
+        } else {
+            contentDeadlines.remove(session.number());
+        }
+        rescheduleContentTimeout(context);
+    }
+
+    private void forgetContentDeadline(ChannelHandlerContext context, int channel) {
+        if (contentDeadlines.remove(channel) != null) {
+            rescheduleContentTimeout(context);
+        }
+    }
+
+    private void rescheduleContentTimeout(ChannelHandlerContext context) {
+        if (contentClockPaused || state != State.OPEN || contentDeadlines.isEmpty()) {
+            cancelContentTimeout();
+            return;
+        }
+        long earliest = Long.MAX_VALUE;
+        for (ContentDeadline deadline : contentDeadlines.values()) {
+            earliest = Math.min(earliest, Math.min(deadline.idleDeadlineNanos(),
+                    deadline.absoluteDeadlineNanos()));
+        }
+        // Content progress only moves deadlines forward. Keep an already scheduled timer
+        // if it fires no later than the new earliest deadline; it re-evaluates and
+        // schedules the next wakeup itself. This avoids creating and cancelling one
+        // ScheduledFuture per BODY frame on the hot path.
+        if (contentTimeoutTask != null && contentTimeoutDueNanos <= earliest) {
+            return;
+        }
+        cancelContentTimeout();
+        long delay = Math.max(0, earliest - clock.getAsLong());
+        contentTimeoutDueNanos = earliest;
+        contentTimeoutTask = context.executor().schedule(
+                () -> checkContentTimeouts(context), delay, TimeUnit.NANOSECONDS);
+    }
+
+    private void checkContentTimeouts(ChannelHandlerContext context) {
+        contentTimeoutTask = null;
+        contentTimeoutDueNanos = Long.MAX_VALUE;
+        if (contentClockPaused || state != State.OPEN) return;
+        long now = clock.getAsLong();
+        int expiredChannel = -1;
+        boolean expiredByLifetime = false;
+        for (Iterator<Map.Entry<Integer, ContentDeadline>> iterator = contentDeadlines.entrySet().iterator();
+             iterator.hasNext();) {
+            Map.Entry<Integer, ContentDeadline> entry = iterator.next();
+            AmqpBroker.ChannelSession session = channels.get(entry.getKey());
+            if (session == null || !session.isAwaitingContent()) {
+                iterator.remove();
+                continue;
+            }
+            ContentDeadline deadline = entry.getValue();
+            if (now >= deadline.idleDeadlineNanos() || now >= deadline.absoluteDeadlineNanos()) {
+                expiredChannel = entry.getKey();
+                expiredByLifetime = now >= deadline.absoluteDeadlineNanos()
+                        && now < deadline.idleDeadlineNanos();
+                break;
+            }
+        }
+        if (expiredChannel >= 0) {
+            if (expiredByLifetime) {
+                LOG.warn("connection={} pending content on channel={} exceeded its maximum lifetime; closing",
+                        connectionId, expiredChannel);
+            } else {
+                LOG.warn("connection={} pending content on channel={} made no progress for {} ms; closing",
+                        connectionId, expiredChannel, properties.getPendingContentTimeout().toMillis());
+            }
+            state = State.CLOSED;
+            cancelHeartbeat();
+            cancelHandshakeTimeout();
+            cancelCloseOkTimeout();
+            cancelReadPauseTimeout();
+            cancelContentTimeout();
+            context.close();
+            return;
+        }
+        rescheduleContentTimeout(context);
+    }
+
+    private void pauseContentClock() {
+        if (contentClockPaused) return;
+        contentClockPaused = true;
+        contentPausedAtNanos = clock.getAsLong();
+        cancelContentTimeout();
+    }
+
+    private void resumeContentClock(ChannelHandlerContext context) {
+        if (!contentClockPaused) return;
+        long now = clock.getAsLong();
+        long pausedFor = Math.max(0, now - contentPausedAtNanos);
+        for (Map.Entry<Integer, ContentDeadline> entry : contentDeadlines.entrySet()) {
+            entry.getValue().shift(now, pausedFor);
+        }
+        contentClockPaused = false;
+        rescheduleContentTimeout(context);
+    }
+
+    private void cancelContentTimeout() {
+        ScheduledFuture<?> task = contentTimeoutTask;
+        contentTimeoutTask = null;
+        contentTimeoutDueNanos = Long.MAX_VALUE;
+        cancelFuture(task);
+    }
+
+    private static long addCapped(long value, long increment) {
+        return increment > Long.MAX_VALUE - value ? Long.MAX_VALUE : value + increment;
+    }
+
+    private static final class ContentDeadline {
+        private long idleDeadlineNanos;
+        private long absoluteDeadlineNanos;
+        private final long idleCreatedAtNanos;
+        private boolean idleCreatedWhilePaused;
+        private final long absoluteCreatedAtNanos;
+        private boolean absoluteCreatedWhilePaused;
+
+        private ContentDeadline(long idleDeadlineNanos, long absoluteDeadlineNanos,
+                                long idleCreatedAtNanos, boolean idleCreatedWhilePaused,
+                                long absoluteCreatedAtNanos, boolean absoluteCreatedWhilePaused) {
+            this.idleDeadlineNanos = idleDeadlineNanos;
+            this.absoluteDeadlineNanos = absoluteDeadlineNanos;
+            this.idleCreatedAtNanos = idleCreatedAtNanos;
+            this.idleCreatedWhilePaused = idleCreatedWhilePaused;
+            this.absoluteCreatedAtNanos = absoluteCreatedAtNanos;
+            this.absoluteCreatedWhilePaused = absoluteCreatedWhilePaused;
+        }
+
+        private long idleDeadlineNanos() {
+            return idleDeadlineNanos;
+        }
+
+        private long absoluteDeadlineNanos() {
+            return absoluteDeadlineNanos;
+        }
+
+        private long absoluteCreatedAtNanos() {
+            return absoluteCreatedAtNanos;
+        }
+
+        private boolean absoluteCreatedWhilePaused() {
+            return absoluteCreatedWhilePaused;
+        }
+
+        private void shift(long nowNanos, long pausedFor) {
+            // Each deadline has its own pause-creation metadata: a content-progress frame
+            // resets only the idle deadline while the absolute deadline keeps the time of
+            // the original publish. Clear the flags after this pause is compensated so a
+            // later pause extends both deadlines by its full duration.
+            long idleShift = idleCreatedWhilePaused
+                    ? Math.max(0, nowNanos - idleCreatedAtNanos) : pausedFor;
+            long absoluteShift = absoluteCreatedWhilePaused
+                    ? Math.max(0, nowNanos - absoluteCreatedAtNanos) : pausedFor;
+            if (idleShift > 0) {
+                idleDeadlineNanos = addCapped(idleDeadlineNanos, idleShift);
+            }
+            if (absoluteShift > 0) {
+                absoluteDeadlineNanos = addCapped(absoluteDeadlineNanos, absoluteShift);
+            }
+            idleCreatedWhilePaused = false;
+            absoluteCreatedWhilePaused = false;
+        }
+    }
+
     private void startHeartbeat(ChannelHandlerContext context, int seconds) {
         cancelHeartbeat();
         heartbeatSeconds = seconds;
@@ -821,14 +1622,16 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             return;
         }
         long halfPeriodNanos = TimeUnit.SECONDS.toNanos(seconds) / 2;
-        heartbeatTask = context.executor().schedule(
+        heartbeatTask = context.channel().eventLoop().schedule(
                 () -> heartbeatTick(context), halfPeriodNanos, TimeUnit.NANOSECONDS);
     }
 
     private void startHandshakeTimeout(ChannelHandlerContext context) {
-        cancelHandshakeTimeout();
+        if (handshakeTimeoutTask != null) {
+            return;
+        }
         Duration timeout = properties.getHandshakeTimeout();
-        handshakeTimeoutTask = context.executor().schedule(() -> {
+        handshakeTimeoutTask = context.channel().eventLoop().schedule(() -> {
             handshakeTimeoutTask = null;
             if (state == State.AWAIT_PROTOCOL_HEADER || state == State.AWAIT_START_OK
                     || state == State.AWAIT_TUNE_OK || state == State.AWAIT_OPEN) {
@@ -844,9 +1647,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private void cancelHandshakeTimeout() {
         ScheduledFuture<?> task = handshakeTimeoutTask;
         handshakeTimeoutTask = null;
-        if (task != null) {
-            task.cancel(false);
-        }
+        cancelFuture(task);
     }
 
     private void heartbeatTick(ChannelHandlerContext context) {
@@ -875,35 +1676,67 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         if (now >= sendAt) {
             lastOutboundNanos = now;
             LOG.debug("connection={} SEND heartbeat channel=0", connectionId);
-            context.writeAndFlush(AmqpFrame.heartbeat());
+            synchronized (outboundLock) {
+                writeFrameLocked(context, AmqpFrame.heartbeat(), true);
+            }
             sendAt = now + halfPeriodNanos;
         }
         long nextWakeup = Math.min(expiresAt, sendAt) - now;
-        heartbeatTask = context.executor().schedule(
+        heartbeatTask = context.channel().eventLoop().schedule(
                 () -> heartbeatTick(context), nextWakeup, TimeUnit.NANOSECONDS);
     }
 
     private void cancelHeartbeat() {
         ScheduledFuture<?> task = heartbeatTask;
         heartbeatTask = null;
-        if (task != null) {
-            task.cancel(false);
-        }
+        cancelFuture(task);
     }
 
     private void cancelCloseOkTimeout() {
         ScheduledFuture<?> task = closeOkTimeout;
         closeOkTimeout = null;
-        if (task != null) {
-            task.cancel(false);
-        }
+        cancelFuture(task);
+    }
+
+    /**
+     * Bound every path that closes only after an outbound write completes. The write may
+     * never run, for example behind a large body or because the peer stopped reading, so
+     * the socket must still be closed after a fixed deadline independent of that future.
+     */
+    private void scheduleForcedClose(ChannelHandlerContext context, String reason) {
+        cancelCloseOkTimeout();
+        closeOkTimeout = context.executor().schedule(() -> {
+            closeOkTimeout = null;
+            if (context.channel().isActive()) {
+                LOG.warn("connection={} {} within {}s; forcing socket close",
+                        connectionId, reason, CLOSE_OK_TIMEOUT_SECONDS);
+                state = State.CLOSED;
+                context.close();
+            }
+        }, CLOSE_OK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
     private void cancelReadPauseTimeout() {
         ScheduledFuture<?> task = readPauseTimeout;
         readPauseTimeout = null;
-        if (task != null) {
+        cancelFuture(task);
+    }
+
+    /**
+     * Cancellation is bookkeeping, not a reason to skip closing a dead transport or
+     * cleaning up a released session. Netty dispatches cross-executor cancellation
+     * through the same bounded task queue as commands, so a saturated or shutting-down
+     * executor can reject it; every timer callback independently re-checks terminal
+     * state and channel activity before doing work.
+     */
+    private static void cancelFuture(ScheduledFuture<?> task) {
+        if (task == null) {
+            return;
+        }
+        try {
             task.cancel(false);
+        } catch (RejectedExecutionException ignored) {
+            // Best effort; the queued callback observes the connection's terminal state.
         }
     }
 

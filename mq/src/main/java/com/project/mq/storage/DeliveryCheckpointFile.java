@@ -45,18 +45,18 @@ final class DeliveryCheckpointFile {
         Path file = path(directory);
         byte[] encoded;
         try {
-            encoded = Files.readAllBytes(file);
+            encoded = StorageFiles.readAllBytes(file);
         } catch (NoSuchFileException missing) {
             return Optional.empty();
         }
         return Optional.of(decode(encoded, file));
     }
 
-    static void write(Path directory, DeliveryCheckpoint checkpoint) throws IOException {
+    static int write(Path directory, DeliveryCheckpoint checkpoint) throws IOException {
         byte[] snapshot = encode(checkpoint);
         Path temporary = temporaryPath(directory);
         Path target = path(directory);
-        try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE,
+        try (FileChannel channel = StorageFiles.open(temporary, StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
             writeFully(channel, snapshot);
             channel.force(true);
@@ -69,6 +69,7 @@ final class DeliveryCheckpointFile {
                     unsupported);
         }
         AckCheckpointFile.forceDirectory(directory);
+        return snapshot.length;
     }
 
     static byte[] encode(DeliveryCheckpoint checkpoint) {

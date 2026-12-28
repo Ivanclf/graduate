@@ -41,6 +41,25 @@ public final class AmqpFrameEncoder extends MessageToByteEncoder<AmqpFrame> {
         return maxFrameSize;
     }
 
+    /** Caller transfers ownership of the complete wire buffer to Netty on write. */
+    public static ByteBuf encodeBody(io.netty.buffer.ByteBufAllocator allocator, int channel,
+                                     byte[] body, int offset, int length, int frameMax) {
+        Objects.checkFromIndexSize(offset, length, body.length);
+        if (channel < 1 || channel > AmqpConstants.MAX_CHANNEL_ID
+                || (long) length + AmqpConstants.FRAME_OVERHEAD > frameMax) {
+            throw new IllegalArgumentException("invalid BODY channel or size");
+        }
+        int size = length + AmqpConstants.FRAME_OVERHEAD;
+        ByteBuf out = allocator.ioBuffer(size, size);
+        try {
+            return out.writeByte(AmqpFrameType.BODY.wireValue()).writeShort(channel).writeInt(length)
+                    .writeBytes(body, offset, length).writeByte(AmqpConstants.FRAME_END);
+        } catch (Throwable failure) {
+            out.release();
+            throw failure;
+        }
+    }
+
     @Override
     protected void encode(ChannelHandlerContext context, AmqpFrame frame, ByteBuf out) {
         Objects.requireNonNull(frame, "frame");
@@ -52,7 +71,7 @@ public final class AmqpFrameEncoder extends MessageToByteEncoder<AmqpFrame> {
         out.writeByte(frame.type().wireValue());
         out.writeShort(frame.channel());
         out.writeInt(frame.payloadSize());
-        out.writeBytes(frame.payload());
+        frame.writePayloadTo(out);
         out.writeByte(AmqpConstants.FRAME_END);
     }
 }

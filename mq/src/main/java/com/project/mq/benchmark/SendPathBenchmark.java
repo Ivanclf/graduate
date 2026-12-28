@@ -38,8 +38,10 @@ import java.lang.management.ThreadMXBean;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Instant;
@@ -187,9 +189,15 @@ public final class SendPathBenchmark {
         String prefix = "t10-" + label.replaceAll("[^A-Za-z0-9_-]", "_") + "-";
         Path session = Files.createTempDirectory(dataDirectory, prefix);
         List<RoundRecord> records = new ArrayList<>();
+        Path samplesTemp = null;
+        Path rawTemp = null;
+        Path summaryTemp = null;
+        Path metadataTemp = null;
+        Path summaryTextTemp = null;
         try (Harness harness = new Harness()) {
+            samplesTemp = Files.createTempFile(outputDirectory, "latency-samples.", ".tmp");
             try (BufferedWriter samples = Files.newBufferedWriter(
-                    outputDirectory.resolve("latency-samples.csv"), StandardCharsets.UTF_8,
+                    samplesTemp, StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
                     StandardOpenOption.WRITE)) {
                 samples.write(SAMPLE_HEADER);
@@ -252,9 +260,12 @@ public final class SendPathBenchmark {
             for (RoundRecord record : records) {
                 rawLines.add(record.rawRow());
             }
-            Files.write(outputDirectory.resolve("raw-rounds.csv"), rawLines, StandardCharsets.UTF_8);
-            Files.write(outputDirectory.resolve("summary.csv"), summaryLines, StandardCharsets.UTF_8);
-            Files.writeString(outputDirectory.resolve("metadata.txt"),
+            rawTemp = Files.createTempFile(outputDirectory, "raw-rounds.", ".tmp");
+            Files.write(rawTemp, rawLines, StandardCharsets.UTF_8);
+            summaryTemp = Files.createTempFile(outputDirectory, "summary.", ".tmp");
+            Files.write(summaryTemp, summaryLines, StandardCharsets.UTF_8);
+            metadataTemp = Files.createTempFile(outputDirectory, "metadata.", ".tmp");
+            Files.writeString(metadataTemp,
                     metadata(label, runId, rounds, payloadCases, frameMaxes, harness), StandardCharsets.UTF_8);
             String summary = "run_id=" + runId + System.lineSeparator()
                     + "label=" + label + System.lineSeparator()
@@ -267,14 +278,50 @@ public final class SendPathBenchmark {
                     + "expected_validated_messages=" + expectedValidatedMessages + System.lineSeparator()
                     + "observed_validated_messages=" + observedValidatedMessages
                     + System.lineSeparator();
-            Files.writeString(outputDirectory.resolve("summary.txt"), summary, StandardCharsets.UTF_8);
+            summaryTextTemp = Files.createTempFile(outputDirectory, "summary.", ".txt.tmp");
+            Files.writeString(summaryTextTemp, summary, StandardCharsets.UTF_8);
+            // Publish only after the complete matrix, row-count checks and all temp files
+            // are ready. A failed rerun leaves the previous evidence generation intact.
+            publishReplacing(samplesTemp, outputDirectory.resolve("latency-samples.csv"));
+            samplesTemp = null;
+            publishReplacing(rawTemp, outputDirectory.resolve("raw-rounds.csv"));
+            rawTemp = null;
+            publishReplacing(summaryTemp, outputDirectory.resolve("summary.csv"));
+            summaryTemp = null;
+            publishReplacing(metadataTemp, outputDirectory.resolve("metadata.txt"));
+            metadataTemp = null;
+            publishReplacing(summaryTextTemp, outputDirectory.resolve("summary.txt"));
+            summaryTextTemp = null;
             System.out.println("T10_COMPLETE " + summary.replace(System.lineSeparator(), " "));
             System.out.print(Files.readString(outputDirectory.resolve("summary.csv"), StandardCharsets.UTF_8));
         } finally {
+            deleteQuietly(samplesTemp);
+            deleteQuietly(rawTemp);
+            deleteQuietly(summaryTemp);
+            deleteQuietly(metadataTemp);
+            deleteQuietly(summaryTextTemp);
             deleteRecursively(session);
             if (!rootExisted) {
                 Files.deleteIfExists(dataDirectory);
             }
+        }
+    }
+
+    private static void publishReplacing(Path temporary, Path target) throws IOException {
+        try {
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException unsupported) {
+            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static void deleteQuietly(Path path) {
+        if (path == null) return;
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException ignored) {
+            // Best-effort temp cleanup; the primary failure is already propagating.
         }
     }
 
@@ -435,8 +482,9 @@ public final class SendPathBenchmark {
                 "flow_control=fixed in-flight message window; server sends one window then waits for a one-byte client permit after each validated window; window_messages=min(total_messages,max(1,min(256,floor(33554432/body_bytes))))",
                 "latency=server before first write of a message to client complete byte validation of that message; streaming with the fixed in-flight window; nearest-rank pooled percentiles",
                 "throughput=validated BODY bytes divided by elapsed_ns from first send start to final client completion; MiB=1048576 bytes",
-                "process_cpu_scope=whole benchmark JVM: server and client event loops, allocation and GC/JIT during the timed window; process CPU time delta",
-                "server_thread_cpu_scope=server event-loop thread CPU time delta over the timed window; excludes client and GC threads",
+                "process_cpu_scope=whole benchmark JVM: server and client event loops, allocation and GC/JIT; CPU delta ends after final client completion plus server write completion and FileRegion release/drain",
+                "server_thread_cpu_scope=server event-loop thread CPU time delta over the same start-to-post-drain interval; excludes client and GC threads",
+                "cpu_window_note=latency/throughput end at final client receipt while CPU includes trailing server write completion and reference release; cpu_cores_used uses the throughput elapsed as denominator",
                 "cpu_clock_note=OS process and thread CPU clocks are tick-quantized (observed 15.625 ms on the Windows host); raw ns deltas are retained, every measured trial must have positive process and server-thread CPU deltas, and summary medians use multiple rounds",
                 "claim_scope=net cost of complete benchmark paths, including path-specific framing work and the common client decode/validation; not an isolated memcpy coefficient and not a production-broker result",
                 "process_cpu_available=" + (harness.processCpuAvailable ? "true" : "false"),
@@ -460,12 +508,25 @@ public final class SendPathBenchmark {
             command[0] = "git";
             System.arraycopy(arguments, 0, command, 1, arguments.length);
             Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            // Drain stdout concurrently. Waiting for exit before reading deadlocks once
+            // git status emits more than the OS pipe buffer (a dirty tree can easily do so).
+            java.util.concurrent.FutureTask<byte[]> reader = new java.util.concurrent.FutureTask<>(
+                    () -> process.getInputStream().readAllBytes());
+            Thread readerThread = new Thread(reader, "t10-git-output-reader");
+            readerThread.setDaemon(true);
+            readerThread.start();
             if (!process.waitFor(5, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 process.waitFor(1, TimeUnit.SECONDS);
                 return null;
             }
-            byte[] output = process.getInputStream().readAllBytes();
+            byte[] output;
+            try {
+                output = reader.get(1, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException unreadable) {
+                process.destroyForcibly();
+                return null;
+            }
             if (process.exitValue() != 0) {
                 return null;
             }
@@ -713,7 +774,11 @@ public final class SendPathBenchmark {
         private final boolean processCpuAvailable;
 
         private Harness() {
-            epoll = Epoll.isAvailable();
+            // Netty's epoll channel only uses sendfile for DefaultFileRegion; a custom
+            // FileRegion goes through transferToArbitraryChannel (user-space copy), which
+            // would make the T10 file-region comparison platform-dependent. Default to NIO
+            // where transferTo can use the socket's direct path; epoll remains opt-in.
+            epoll = Epoll.isAvailable() && Boolean.getBoolean("mq.benchmark.epoll");
             transportName = epoll ? "epoll" : "nio";
             IoHandlerFactory ioHandler = epoll ? EpollIoHandler.newFactory() : NioIoHandler.newFactory();
             serverGroup = new MultiThreadIoEventLoopGroup(1,
@@ -823,8 +888,12 @@ public final class SendPathBenchmark {
                 if (elapsed <= 0) {
                     throw new AssertionError("nonpositive elapsed time: " + elapsed);
                 }
-                long processCpu = receiver.processCpuEndNs - configuredSender.processCpuStartNs;
-                long serverCpu = receiver.serverThreadCpuEndNs - configuredSender.serverThreadCpuStartNs;
+                // Capture CPU after the final writes and region releases have drained so
+                // both paths pay for their own trailing work (the file-region path also
+                // releases reference-counted regions). Latency still ends at client receipt.
+                long processCpu = processCpuNanos() - configuredSender.processCpuStartNs;
+                long serverCpu = configuredSender.threadCpuTimeNanos()
+                        - configuredSender.serverThreadCpuStartNs;
                 if (processCpu < 0 || serverCpu < 0) {
                     throw new AssertionError("negative CPU clock delta: process=" + processCpu
                             + " server=" + serverCpu);

@@ -2,6 +2,7 @@ package com.project.mq.benchmark;
 
 import io.netty.channel.FileRegion;
 import io.netty.util.AbstractReferenceCounted;
+import io.netty.util.IllegalReferenceCountException;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -66,6 +67,9 @@ final class SharedFileRegion extends AbstractReferenceCounted implements FileReg
 
     @Override
     public long transferTo(WritableByteChannel target, long requestedPosition) throws IOException {
+        if (refCnt() <= 0) {
+            throw new IllegalReferenceCountException(0);
+        }
         if (requestedPosition < 0 || requestedPosition > count) {
             throw new IllegalArgumentException("requested transfer position " + requestedPosition
                     + " is outside region count " + count);

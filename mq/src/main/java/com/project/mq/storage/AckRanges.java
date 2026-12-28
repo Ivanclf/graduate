@@ -32,6 +32,9 @@ final class AckRanges {
         long end = endExclusive;
 
         Map.Entry<Long, Long> previous = ranges.floorEntry(start);
+        if (previous != null && previous.getValue() >= end) {
+            return false;
+        }
         if (previous != null && previous.getValue() >= start) {
             start = previous.getKey();
             end = Math.max(end, previous.getValue());
@@ -46,6 +49,16 @@ final class AckRanges {
         }
         ranges.put(start, end);
         return true;
+    }
+
+    void remove(long sequence) {
+        Map.Entry<Long, Long> range = ranges.floorEntry(sequence);
+        if (range == null || sequence >= range.getValue()) return;
+        long start = range.getKey();
+        long end = range.getValue();
+        ranges.remove(start);
+        if (start < sequence) ranges.put(start, sequence);
+        if (sequence + 1 < end) ranges.put(sequence + 1, end);
     }
 
     boolean contains(long sequence) {
@@ -91,6 +104,14 @@ final class AckRanges {
         if (crossingEnd != null) {
             ranges.put(exclusiveBoundary, crossingEnd);
         }
+    }
+
+    List<AckRange> rangesFrom(long base) {
+        List<AckRange> result = new java.util.ArrayList<>();
+        ranges.forEach((start, end) -> {
+            if (end > base) result.add(new AckRange(Math.max(start, base), end));
+        });
+        return result;
     }
 
     List<AckRange> ranges() {

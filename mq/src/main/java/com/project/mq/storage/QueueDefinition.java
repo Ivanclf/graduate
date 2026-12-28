@@ -1,8 +1,10 @@
 package com.project.mq.storage;
 
 import com.project.mq.protocol.AmqpCommand.QueueDeclare;
+import com.project.mq.protocol.AmqpCommandCodec;
 
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Durable queue declaration retained in {@code queue.meta}. Only durable queues have
@@ -22,5 +24,24 @@ public record QueueDefinition(String name, boolean exclusive, boolean autoDelete
         if (name.isEmpty()) {
             throw new IllegalArgumentException("a persisted queue name must not be empty");
         }
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        if (this == other) {
+            return true;
+        }
+        if (!(other instanceof QueueDefinition definition)) {
+            return false;
+        }
+        return name.equals(definition.name) && exclusive == definition.exclusive
+                && autoDelete == definition.autoDelete
+                && AmqpCommandCodec.fieldTableEquals(arguments, definition.arguments);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(name, exclusive, autoDelete) * 31
+                + AmqpCommandCodec.fieldTableHash(arguments);
     }
 }

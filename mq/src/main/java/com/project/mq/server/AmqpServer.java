@@ -26,6 +26,7 @@ import org.springframework.stereotype.Component;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -49,6 +50,11 @@ public class AmqpServer implements SmartLifecycle {
     private final AmqpServerProperties properties;
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
+    private io.netty.channel.group.ChannelGroup clients;
+    private io.netty.util.concurrent.DefaultEventExecutorGroup commands;
+    private java.util.concurrent.ExecutorService cleanupExecutor;
+    private ScheduledExecutorService inventory;
+    private volatile ScheduledExecutorService inventoryReconcile;
     private final AtomicInteger activeConnections = new AtomicInteger();
     private volatile Channel serverChannel;
     private volatile LogStore logStore;
@@ -72,12 +78,22 @@ public class AmqpServer implements SmartLifecycle {
         Class<? extends io.netty.channel.ServerChannel> serverChannelClass = Epoll.isAvailable()
                 ? EpollServerSocketChannel.class : NioServerSocketChannel.class;
 
-        bossGroup = new MultiThreadIoEventLoopGroup(1,
-                new DefaultThreadFactory("mq-amqp-boss"), ioHandlerFactory);
-        workerGroup = new MultiThreadIoEventLoopGroup(1,
-                new DefaultThreadFactory("mq-amqp-worker"), ioHandlerFactory);
         LogStore openedLogStore = null;
         try {
+            // Construct every executor inside the guarded region: an Error (for example
+            // OutOfMemoryError) after the first thread group exists must still shut the
+            // already-created resources down instead of leaking threads.
+            bossGroup = new MultiThreadIoEventLoopGroup(1,
+                    new DefaultThreadFactory("mq-amqp-boss"), ioHandlerFactory);
+            workerGroup = new MultiThreadIoEventLoopGroup(1,
+                    new DefaultThreadFactory("mq-amqp-worker"), ioHandlerFactory);
+            commands = new io.netty.util.concurrent.DefaultEventExecutorGroup(4,
+                    new DefaultThreadFactory("mq-storage"), 16384,
+                    io.netty.util.concurrent.RejectedExecutionHandlers.reject());
+            clients = new io.netty.channel.group.DefaultChannelGroup(workerGroup.next(), true);
+            CommandAdmission admission = new CommandAdmission(properties);
+            cleanupExecutor = Executors.newSingleThreadExecutor(
+                    new DefaultThreadFactory("mq-cleanup"));
             if (properties.getStorageDirectory() != null) {
                 try {
                     openedLogStore = new LogStore(properties.getStorageDirectory(), properties.logConfig());
@@ -100,14 +116,18 @@ public class AmqpServer implements SmartLifecycle {
                                 channel.close();
                                 return;
                             }
+                            clients.add(channel);
                             channel.closeFuture().addListener(
                                     ignored -> activeConnections.decrementAndGet());
+                            AmqpConnectionHandler handler = new AmqpConnectionHandler(properties,
+                                    System::nanoTime, newBroker, cleanupExecutor);
                             channel.pipeline()
                                     .addLast("protocolHeaderDecoder", new AmqpProtocolHeaderDecoder())
                                     .addLast("frameDecoder", new AmqpFrameDecoder(properties.getFrameMax()))
                                     .addLast("frameEncoder", new AmqpFrameEncoder(properties.getFrameMax()))
-                                    .addLast("connectionHandler",
-                                            new AmqpConnectionHandler(properties, System::nanoTime, newBroker));
+                                    .addLast("bodyChunks", new io.netty.handler.stream.ChunkedWriteHandler())
+                                    .addLast("admission", admission.guard(handler))
+                                    .addLast(commands, "connectionHandler", handler);
                         }
                     });
             ChannelFuture bind = bootstrap.bind(properties.getHost(), properties.getPort())
@@ -121,9 +141,10 @@ public class AmqpServer implements SmartLifecycle {
             broker = newBroker;
             running = true;
             startMemoryMonitor(newBroker);
+            if (openedLogStore != null) startInventory(openedLogStore, newBroker);
             LOG.info("AMQP server listening on {} (transport={})",
                     serverChannel.localAddress(), serverChannel.getClass().getSimpleName());
-        } catch (RuntimeException failure) {
+        } catch (Throwable failure) {
             running = false;
             stopMemoryMonitor();
             Channel bound = serverChannel;
@@ -133,9 +154,19 @@ public class AmqpServer implements SmartLifecycle {
             }
             broker = null;
             logStore = null;
-            closeLogStore(openedLogStore, failure);
-            shutdownEventLoops();
-            throw failure;
+            boolean storageSafe = shutdownEventLoops();
+            if (storageSafe) {
+                closeLogStore(openedLogStore, failure);
+            } else {
+                LOG.warn("skipping storage close after startup failure: command executors are still running");
+            }
+            if (failure instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException(failure);
         }
     }
 
@@ -151,21 +182,28 @@ public class AmqpServer implements SmartLifecycle {
         if (listening != null) {
             listening.close().awaitUninterruptibly();
         }
-        shutdownEventLoops();
+        boolean storageSafe = shutdownEventLoops();
         LogStore store = logStore;
         logStore = null;
         broker = null;
         if (store != null) {
-            try {
-                store.close();
-            } catch (IOException failure) {
-                LOG.warn("failed to close AMQP queue logs cleanly", failure);
+            if (!storageSafe) {
+                // Closing while a stuck command thread may still append would turn a
+                // shutdown timeout into use-after-close corruption; leave the store open
+                // and report the stuck executors instead.
+                LOG.warn("skipping AMQP storage close: command executors did not terminate");
+            } else {
+                try {
+                    store.close();
+                } catch (IOException failure) {
+                    LOG.warn("failed to close AMQP queue logs cleanly", failure);
+                }
             }
         }
         LOG.info("AMQP server stopped");
     }
 
-    private static void closeLogStore(LogStore store, RuntimeException failure) {
+    private static void closeLogStore(LogStore store, Throwable failure) {
         if (store == null) {
             return;
         }
@@ -176,17 +214,131 @@ public class AmqpServer implements SmartLifecycle {
         }
     }
 
-    private void shutdownEventLoops() {
+    private boolean shutdownEventLoops() {
         EventLoopGroup worker = workerGroup;
         EventLoopGroup boss = bossGroup;
         workerGroup = null;
         bossGroup = null;
-        if (worker != null) {
-            worker.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();
+        boolean inventoryStopped = stopInventory(inventory);
+        inventory = null;
+        boolean reconcileStopped = stopInventory(inventoryReconcile);
+        inventoryReconcile = null;
+        // Keep both executors alive through inactive/unregistered and pipeline teardown.
+        if (clients != null) clients.close().awaitUninterruptibly();
+        if (worker != null) worker.next().submit(() -> {}).awaitUninterruptibly();
+        boolean storageSafe = true;
+        if (commands != null) {
+            // A command thread blocked in fsync must not make shutdown wait forever: ask
+            // every executor to stop and bound the wait before releasing resources.
+            commands.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+            boolean terminated = false;
+            try {
+                terminated = commands.awaitTermination(10, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            if (!terminated) {
+                commands.shutdownNow();
+                try {
+                    terminated = commands.awaitTermination(2, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (!terminated) {
+                storageSafe = false;
+                LOG.warn("command executors did not terminate within their shutdown deadline");
+            }
+            commands = null;
         }
+        if (worker != null) worker.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();
+        clients = null;
         if (boss != null) {
             boss.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();
         }
+        boolean cleanupStopped = true;
+        java.util.concurrent.ExecutorService cleanup = cleanupExecutor;
+        cleanupExecutor = null;
+        if (cleanup != null) {
+            cleanup.shutdown();
+            try {
+                if (!cleanup.awaitTermination(5, TimeUnit.SECONDS)) {
+                    cleanup.shutdownNow();
+                    if (!cleanup.awaitTermination(2, TimeUnit.SECONDS)) {
+                        cleanupStopped = false;
+                        LOG.warn("connection cleanup executor did not stop within its deadline");
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                cleanup.shutdownNow();
+                cleanupStopped = false;
+            }
+        }
+        return storageSafe && cleanupStopped && inventoryStopped && reconcileStopped;
+    }
+
+    private void startInventory(LogStore store, AmqpBroker active) {
+        inventory = Executors.newSingleThreadScheduledExecutor(new DefaultThreadFactory("mq-inventory"));
+        // The final ACK may be the only way to lift storage pressure. Do not wait
+        // for another publish, an inventory scan or shutdown to retry failed I/O.
+        inventory.scheduleWithFixedDelay(() -> {
+            try {
+                active.retryAcknowledgements();
+            } catch (RuntimeException failure) {
+                LOG.warn("acknowledgement maintenance failed", failure);
+            }
+        }, 1, 1, TimeUnit.SECONDS);
+        inventory.scheduleWithFixedDelay(() -> {
+            try {
+                active.retryLifecycleSyncs();
+            } catch (RuntimeException failure) {
+                LOG.warn("lifecycle maintenance failed", failure);
+            }
+        }, 1, 1, TimeUnit.SECONDS);
+        inventory.scheduleWithFixedDelay(() -> {
+            try {
+                active.retryStorageDeletes();
+            } catch (RuntimeException failure) {
+                LOG.warn("storage deletion maintenance failed", failure);
+            }
+        }, 1, 1, TimeUnit.SECONDS);
+        // A slow full-directory reconcile must not delay the one-second acknowledgement
+        // and deletion retries that are the only way out of storage backpressure.
+        ScheduledExecutorService reconcileExecutor =
+                Executors.newSingleThreadScheduledExecutor(new DefaultThreadFactory("mq-inventory-reconcile"));
+        inventoryReconcile = reconcileExecutor;
+        reconcileExecutor.scheduleWithFixedDelay(() -> {
+            try {
+                store.reconcile();
+                LOG.info("MQ_STORAGE_SAMPLE data_bytes={} metadata_bytes={}",
+                        store.retainedLogBytes(), store.metadataBytes());
+            } catch (IOException | RuntimeException failure) {
+                LOG.warn("storage inventory failed, restricting publishes", failure);
+            } finally {
+                active.resampleStorage();
+            }
+        }, 30, 30, TimeUnit.SECONDS);
+    }
+
+    private static boolean stopInventory(ScheduledExecutorService executor) {
+        if (executor == null) {
+            return true;
+        }
+        List<Runnable> abandoned = executor.shutdownNow();
+        if (!abandoned.isEmpty()) {
+            LOG.warn("{} queued inventory tasks did not run during shutdown", abandoned.size());
+        }
+        try {
+            if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
+                LOG.warn("inventory executor did not stop within two seconds (blocked storage I/O)");
+                return false;
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        return true;
     }
 
     private void startMemoryMonitor(AmqpBroker monitored) {

@@ -5,10 +5,10 @@ import com.project.mq.protocol.AmqpContentHeader;
 import com.project.mq.protocol.AmqpFrame;
 import com.project.mq.protocol.AmqpFrameType;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Copies complete AMQP content frames into and back out of the batch payload without
@@ -20,6 +20,13 @@ final class FrameLogCodec {
     }
 
     static byte[] encodePayload(List<MessageContent> messages, int maxBatchBytes) {
+        int total = encodedPayloadSize(messages, maxBatchBytes);
+        byte[] payload = new byte[total];
+        encodePayloadInto(messages, maxBatchBytes, payload, 0);
+        return payload;
+    }
+
+    static int encodedPayloadSize(List<MessageContent> messages, int maxBatchBytes) {
         long total = 0;
         for (MessageContent message : messages) {
             for (AmqpFrame frame : message.frames()) {
@@ -31,17 +38,33 @@ final class FrameLogCodec {
                 }
             }
         }
-        ByteBuffer payload = ByteBuffer.allocate((int) total);
+        return (int) total;
+    }
+
+    /** Writes the complete payload directly into the final batch storage without a second copy. */
+    static void encodePayloadInto(List<MessageContent> messages, int maxBatchBytes,
+                                  byte[] target, int offset) {
+        int total = encodedPayloadSize(messages, maxBatchBytes);
+        Objects.checkFromIndexSize(offset, total, target.length);
+        int cursor = offset;
         for (MessageContent message : messages) {
             for (AmqpFrame frame : message.frames()) {
-                payload.put((byte) frame.type().wireValue());
-                payload.putShort((short) frame.channel());
-                payload.putInt(frame.payloadSize());
-                payload.put(frame.payload());
-                payload.put((byte) AmqpConstants.FRAME_END);
+                target[cursor++] = (byte) frame.type().wireValue();
+                target[cursor++] = (byte) (frame.channel() >>> 8);
+                target[cursor++] = (byte) frame.channel();
+                int size = frame.payloadSize();
+                target[cursor++] = (byte) (size >>> 24);
+                target[cursor++] = (byte) (size >>> 16);
+                target[cursor++] = (byte) (size >>> 8);
+                target[cursor++] = (byte) size;
+                frame.copyPayload(0, target, cursor, size);
+                cursor += size;
+                target[cursor++] = (byte) AmqpConstants.FRAME_END;
             }
         }
-        return payload.array();
+        if (cursor != offset + total) {
+            throw new IllegalStateException("AMQP batch payload length changed while encoding");
+        }
     }
 
     private static void requirePersistableFrame(AmqpFrame frame) {
@@ -91,7 +114,8 @@ final class FrameLogCodec {
                 throw new IllegalArgumentException("invalid frame-end at payload offset " + frameEnd);
             }
             byte[] opaque = Arrays.copyOfRange(payload, position + 7, (int) frameEnd);
-            AmqpFrame frame = new AmqpFrame(AmqpFrameType.find(typeValue).orElseThrow(), channel, opaque);
+            AmqpFrame frame = AmqpFrame.fromOwnedPayload(
+                    AmqpFrameType.find(typeValue).orElseThrow(), channel, opaque);
             position += 8 + (int) size;
 
             if (frame.type() == AmqpFrameType.HEADER) {

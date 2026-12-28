@@ -37,7 +37,7 @@ final class QueueLifecycleFile {
     static boolean hadConsumer(Path directory) throws IOException {
         byte[] encoded;
         try {
-            encoded = Files.readAllBytes(path(directory));
+            encoded = StorageFiles.readAllBytes(path(directory));
         } catch (NoSuchFileException missing) {
             return false;
         }
@@ -62,9 +62,11 @@ final class QueueLifecycleFile {
     }
 
     static void writeHadConsumer(Path directory) throws IOException {
-        if (hadConsumer(directory)) {
-            return;
-        }
+        // Validate an existing image, then always rewrite and re-force both the file and
+        // its directory entry. A previous call may have published the rename before the
+        // directory force failed; an early return would treat that visible-but-not-forced
+        // state as durable and never retry the barrier.
+        hadConsumer(directory);
         ByteBuffer encoded = ByteBuffer.allocate(ENCODED_BYTES);
         encoded.putInt(MAGIC);
         encoded.putInt(FORMAT_VERSION);
@@ -74,7 +76,7 @@ final class QueueLifecycleFile {
         encoded.putInt((int) crc.getValue());
         Path temporary = temporaryPath(directory);
         Path target = path(directory);
-        try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE,
+        try (FileChannel channel = StorageFiles.open(temporary, StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
             ByteBuffer source = ByteBuffer.wrap(encoded.array());
             while (source.hasRemaining()) {

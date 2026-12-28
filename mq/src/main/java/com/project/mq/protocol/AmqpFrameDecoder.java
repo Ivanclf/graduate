@@ -7,6 +7,8 @@ import io.netty.handler.codec.ByteToMessageDecoder;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Incremental AMQP 0-9-1 frame decoder for Netty.
@@ -25,6 +27,14 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
 
     private volatile int maxFrameSize;
     private volatile long maxPayloadSize;
+    /** How long a partial frame may occupy the cumulative buffer without completing. */
+    private static final long PARTIAL_FRAME_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(60);
+    private volatile ChannelHandlerContext context;
+    private ScheduledFuture<?> partialFrameTimeout;
+    private boolean partialFramePending;
+    private boolean partialPaused;
+    private long partialDeadlineNanos;
+    private long partialRemainingNanos;
 
     public AmqpFrameDecoder() {
         this(AmqpConstants.DEFAULT_FRAME_MAX);
@@ -58,11 +68,33 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
     }
 
     @Override
+    public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
+        super.handlerAdded(ctx);
+        this.context = ctx;
+        // ByteToMessageDecoder.handlerRemoved is final; the close future runs on the event
+        // loop and is the reliable place to release the partial-frame timer.
+        ctx.channel().closeFuture().addListener(ignored -> {
+            clearPartialFrame();
+            this.context = null;
+        });
+    }
+
+    @Override
     protected void decode(ChannelHandlerContext context, ByteBuf in, List<Object> out) {
+        if (this.context == null) this.context = context;
+        try {
+            decodeFrame(context, in, out);
+        } catch (RuntimeException | Error failure) {
+            clearPartialFrame();
+            throw failure;
+        }
+    }
+
+    private void decodeFrame(ChannelHandlerContext context, ByteBuf in, List<Object> out) {
         if (in.readableBytes() < AmqpConstants.FRAME_HEADER_SIZE) {
+            markPartialFrame();
             return;
         }
-
         int start = in.readerIndex();
         int rawType = in.getUnsignedByte(start);
         Optional<AmqpFrameType> type = AmqpFrameType.find(rawType);
@@ -85,6 +117,7 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
 
         long wireLength = (long) AmqpConstants.FRAME_HEADER_SIZE + payloadSize + 1;
         if (in.readableBytes() < wireLength) {
+            markPartialFrame();
             return;
         }
 
@@ -100,9 +133,94 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
         byte[] payload = new byte[(int) payloadSize];
         in.getBytes(payloadStart, payload);
         in.readerIndex(start + (int) wireLength);
-        AmqpFrame decoded = new AmqpFrame(type.get(), channel, payload);
+        clearPartialFrame();
+        AmqpFrame decoded = AmqpFrame.fromOwnedPayload(type.get(), channel, payload);
         out.add(decoded);
         observeTuneOk(decoded);
+    }
+
+    private void markPartialFrame() {
+        if (partialFramePending) return;
+        ChannelHandlerContext current = this.context;
+        if (current == null) return;
+        partialFramePending = true;
+        partialDeadlineNanos = System.nanoTime() + PARTIAL_FRAME_TIMEOUT_NANOS;
+        partialRemainingNanos = PARTIAL_FRAME_TIMEOUT_NANOS;
+        if (!partialPaused) {
+            schedulePartialTimer(PARTIAL_FRAME_TIMEOUT_NANOS);
+        }
+    }
+
+    private void schedulePartialTimer(long delayNanos) {
+        cancelPartialTimer();
+        ChannelHandlerContext current = this.context;
+        if (current == null) return;
+        partialFrameTimeout = current.executor().schedule(this::partialFrameTimedOut,
+                Math.max(0, delayNanos), TimeUnit.NANOSECONDS);
+    }
+
+    private void partialFrameTimedOut() {
+        partialFrameTimeout = null;
+        if (!partialFramePending || partialPaused) return;
+        ChannelHandlerContext active = this.context;
+        if (active == null || !active.channel().isActive()) return;
+        partialFramePending = false;
+        active.fireExceptionCaught(FrameProtocolException.frameError(
+                "Incomplete frame did not complete within "
+                        + TimeUnit.NANOSECONDS.toSeconds(PARTIAL_FRAME_TIMEOUT_NANOS) + " s"));
+    }
+
+    /**
+     * Freezes the partial-frame deadline while the connection intentionally stops reading
+     * (outbound or admission backpressure). The bytes may already be queued in the socket;
+     * the server's own read pause must not turn into a FRAME-ERROR timeout.
+     */
+    public void setReadPaused(boolean paused) {
+        ChannelHandlerContext current = this.context;
+        if (current == null) return;
+        try {
+            current.executor().execute(() -> setReadPausedOnEventLoop(paused));
+        } catch (RuntimeException ignored) {
+            // Executor is shutting down; the close listener cancels the timer.
+        }
+    }
+
+    private void setReadPausedOnEventLoop(boolean paused) {
+        if (partialPaused == paused) return;
+        if (paused) {
+            partialPaused = true;
+            if (partialFramePending && partialFrameTimeout != null) {
+                partialRemainingNanos = Math.max(0, partialDeadlineNanos - System.nanoTime());
+                cancelPartialTimer();
+            }
+        } else {
+            partialPaused = false;
+            if (partialFramePending && partialFrameTimeout == null) {
+                if (partialRemainingNanos <= 0) {
+                    partialFrameTimedOut();
+                } else {
+                    partialDeadlineNanos = System.nanoTime() + partialRemainingNanos;
+                    schedulePartialTimer(partialRemainingNanos);
+                }
+            }
+        }
+    }
+
+    private void clearPartialFrame() {
+        partialFramePending = false;
+        cancelPartialTimer();
+    }
+
+    private void cancelPartialTimer() {
+        ScheduledFuture<?> task = partialFrameTimeout;
+        partialFrameTimeout = null;
+        if (task != null) {
+            try {
+                task.cancel(false);
+            } catch (RuntimeException ignored) {
+                // The event loop is shutting down; the callback re-checks active state.
+            }
+        }
     }
 
     /**

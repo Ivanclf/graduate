@@ -28,7 +28,7 @@ public record BrokerResourceSnapshot(
         int pausedConnections,
         long heapUsedBytes,
         long heapCommittedBytes,
-        long heapMaxBytes) {
+        long heapMaxBytes, long assemblingBytes) {
 
     /**
      * Stable single-line key=value form used by the periodic memory sampler. Keep keys
@@ -52,7 +52,7 @@ public record BrokerResourceSnapshot(
                 + " paused_connections=" + pausedConnections
                 + " heap_used_bytes=" + heapUsedBytes
                 + " heap_committed_bytes=" + heapCommittedBytes
-                + " heap_max_bytes=" + heapMaxBytes;
+                + " heap_max_bytes=" + heapMaxBytes + " assembling_bytes=" + assemblingBytes;
     }
 
     static MemoryUsage heap() {

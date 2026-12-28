@@ -88,9 +88,9 @@ public record MessageContent(List<AmqpFrame> frames) {
         byte[] body = new byte[(int) size];
         int offset = 0;
         for (AmqpFrame frame : bodyFrames()) {
-            byte[] payload = frame.payload();
-            System.arraycopy(payload, 0, body, offset, payload.length);
-            offset += payload.length;
+            int length = frame.payloadSize();
+            frame.copyPayload(0, body, offset, length);
+            offset += length;
         }
         return body;
     }

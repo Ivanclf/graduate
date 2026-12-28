@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import math
+import os
 import pathlib
 import re
 import statistics
@@ -28,7 +29,7 @@ SYSTEMS = ("mq", "rabbitmq", "kafka")
 
 RAW_COLUMNS = [
     "run_id", "sequence", "round", "message_size_bytes", "system", "queue_or_topic",
-    "messages_requested", "producer_exit_code", "producer_wall_ms",
+    "messages_requested", "producer_exit_code", "producer_wall_ms", "tool_wall_ms",
     "throughput_msg_s", "throughput_mib_s",
     "p50_ms", "p75_ms", "p95_ms", "p99_ms", "p999_ms", "max_latency_ms", "avg_latency_ms",
     "kafka_records_per_request_avg", "kafka_record_queue_time_avg_ms",
@@ -244,7 +245,9 @@ def verify(root: pathlib.Path) -> Audit:
     expected_rows = rounds * len(sizes) * len(SYSTEMS)
 
     fields, raw = _read_csv(root / "rounds.csv")
-    audit.check(fields == RAW_COLUMNS, "rounds.csv header exactly equals audited schema")
+    legacy_fields = [column for column in RAW_COLUMNS if column != "tool_wall_ms"]
+    audit.check(fields == RAW_COLUMNS or fields == legacy_fields,
+                "rounds.csv header exactly equals audited schema (new or legacy without tool_wall_ms)")
     audit.check(len(raw) == expected_rows, f"rounds.csv row count {len(raw)} == expected {expected_rows}")
     combos: dict[tuple[str, int], list[int]] = defaultdict(list)
     seen_sequences: list[int] = []
@@ -258,6 +261,8 @@ def verify(root: pathlib.Path) -> Audit:
             round_number = _i(row, "round")
             sequence = _i(row, "sequence")
             seen_sequences.append(sequence)
+            audit.check(sequence == index + 1,
+                        f"{tag}: sequence matches chronological file order {index + 1}")
             combos[(system, size)].append(round_number)
             audit.check(row["run_id"] == run_id, f"{tag}: run_id binding")
             audit.check(system in SYSTEMS and size in sizes and 1 <= round_number <= rounds,
@@ -265,7 +270,19 @@ def verify(root: pathlib.Path) -> Audit:
             audit.check(_i(row, "messages_requested") == messages, f"{tag}: messages_requested={messages}")
             audit.check(_i(row, "producer_exit_code") == 0, f"{tag}: producer exited zero")
             audit.check(row["queue_or_topic"].startswith("t11-"), f"{tag}: own queue/topic name")
+            expected_logs = {
+                "producer_log": f"logs/producer-{system}-{size}-r{round_number}.log",
+                "recovery_log": f"logs/recovery-{system}-{size}-r{round_number}.log",
+                "broker_log": f"logs/broker-{system}-{size}-r{round_number}.log",
+            }
+            for key, expected_name in expected_logs.items():
+                audit.check(row.get(key) == expected_name,
+                            f"{tag}: {key} must be {expected_name}")
             wall_ms = _f(row, "producer_wall_ms")
+            tool_wall_text = row.get("tool_wall_ms", "")
+            if fields == RAW_COLUMNS:
+                audit.check(bool(tool_wall_text),
+                            f"{tag}: new schema rows must carry tool_wall_ms")
             audit.check(wall_ms > 0, f"{tag}: positive producer wall duration")
             throughput = _f(row, "throughput_msg_s")
             audit.check(throughput > 0, f"{tag}: positive throughput")
@@ -318,6 +335,14 @@ def verify(root: pathlib.Path) -> Audit:
             after_cpu = _i(row, "broker_cpu_after_usec")
             audit.check(before_cpu > 0 and after_cpu > before_cpu, f"{tag}: cgroup CPU counter advanced")
             used_ms = (after_cpu - before_cpu) / 1000.0
+            if tool_wall_text:
+                tool_wall_ms = _f(row, "tool_wall_ms")
+                audit.check(0 < tool_wall_ms <= wall_ms,
+                            f"{tag}: tool internal window fits inside producer wall")
+                audit.close(tool_wall_ms, messages * 1000.0 / throughput, 0.01,
+                            f"{tag}: tool_wall_ms equals the messages/throughput window")
+            # The cgroup CPU delta spans the whole producer docker run, so its matching
+            # denominator is always producer_wall_ms; tool_wall_ms is informational only.
             cores = (after_cpu - before_cpu) / (wall_ms * 1000.0)
             audit.close(_f(row, "broker_cpu_used_ms"), used_ms, 5e-4, f"{tag}: broker CPU ms formula")
             audit.close(_f(row, "broker_cpu_cores_avg"), cores, 5e-7, f"{tag}: broker cores formula")
@@ -338,12 +363,21 @@ def verify(root: pathlib.Path) -> Audit:
             audit.check(_i(row, "memory_file_after_bytes") <= _i(row, "memory_current_after_bytes"),
                         f"{tag}: file is a subset of current")
 
-            prekill_path = _resolve_log(root, row, "recovery_log").with_name(
-                _resolve_log(root, row, "recovery_log").name.replace("recovery-", "prekill-"))
-            # The caller stores the pre-kill probe under the producer-log stem's sibling name.
-            # Its path is deterministic and checked from the recovery log basename.
-            prekill_text = prekill_path.read_text(encoding="utf-8-sig", errors="strict")
             recovery_path = _resolve_log(root, row, "recovery_log")
+            audit.check(recovery_path.name.startswith("recovery-") and recovery_path.suffix == ".log",
+                        f"{tag}: recovery_log is a recovery-*.log evidence file")
+            # The caller stores the pre-kill probe under the matching prekill-* sibling.
+            # Requiring both fixed names and distinct resolved paths prevents a row from
+            # pointing recovery_log at a prekill file and reusing one probe for both checks.
+            prekill_relative = recovery_path.relative_to(root.resolve()).with_name(
+                recovery_path.name.replace("recovery-", "prekill-", 1))
+            prekill_path = _resolve_log(root, {"prekill_log": prekill_relative.as_posix()},
+                                        "prekill_log")
+            audit.check(prekill_path.name.startswith("prekill-") and prekill_path.suffix == ".log",
+                        f"{tag}: prekill log is a prekill-*.log evidence file")
+            audit.check(prekill_path.resolve() != recovery_path.resolve(),
+                        f"{tag}: prekill and recovery logs must be distinct files")
+            prekill_text = prekill_path.read_text(encoding="utf-8-sig", errors="strict")
             recovery_text = recovery_path.read_text(encoding="utf-8-sig", errors="strict")
             before_probe = parse_probe_log(prekill_text)
             after_probe = parse_probe_log(recovery_text)
@@ -395,10 +429,12 @@ def verify(root: pathlib.Path) -> Audit:
             summary_rows.append(summary)
 
     summary_path = root / "summary.csv"
-    with summary_path.open("w", encoding="utf-8", newline="") as handle:
+    temporary_summary = root / "summary.csv.tmp"
+    with temporary_summary.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=SUMMARY_COLUMNS, lineterminator="\n")
         writer.writeheader()
         writer.writerows(summary_rows)
+    os.replace(temporary_summary, summary_path)
 
     check_fields, reread = _read_csv(summary_path)
     audit.check(check_fields == SUMMARY_COLUMNS, "summary.csv header matches schema")
@@ -451,15 +487,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run_dir", type=pathlib.Path)
     args = parser.parse_args(argv)
     root = args.run_dir.resolve()
-    if not (root / "rounds.csv").is_file():
-        print(f"missing {root / 'rounds.csv'}", file=sys.stderr)
-        return 2
     run_meta: dict[str, Any] | None = None
+    if not root.is_dir():
+        print(f"missing run directory {root}", file=sys.stderr)
+        return 2
     try:
         run_meta = json.loads((root / "run.json").read_text(encoding="utf-8"))
     except Exception:
         pass
-    audit = verify(root)
+    if not (root / "rounds.csv").is_file():
+        audit = Audit()
+        audit.checks += 1
+        audit.failures.append(f"missing {root / 'rounds.csv'}")
+        try:
+            (root / "summary.csv").unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            (root / "summary.csv.tmp").unlink()
+        except FileNotFoundError:
+            pass
+        write_verification(root, audit, run_meta)
+        print(f"T11 verification FAIL: missing {root / 'rounds.csv'}", file=sys.stderr)
+        return 2
+    audit = Audit()
+    try:
+        audit = verify(root)
+    except Exception as error:
+        audit.checks += 1
+        audit.failures.append(f"unexpected verification error {type(error).__name__}: {error}")
+    try:
+        (root / "summary.csv.tmp").unlink()
+    except FileNotFoundError:
+        pass
+    if audit.failures:
+        try:
+            (root / "summary.csv").unlink()
+        except FileNotFoundError:
+            pass
     write_verification(root, audit, run_meta)
     print(f"T11 verification {('PASS' if not audit.failures else 'FAIL')}: "
           f"{audit.checks} checks, {len(audit.failures)} failures")

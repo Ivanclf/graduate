@@ -1,9 +1,12 @@
 package com.project.mq.protocol;
 
 import java.nio.charset.StandardCharsets;
+import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -13,7 +16,9 @@ import java.util.Objects;
  * <p>This is deliberately a small, strongly typed subset rather than a general-purpose
  * method argument map. Later tasks can add their own method records next to these.
  * Connection-class commands always use channel 0; channel-class commands carry their
- * positive logical channel number.</p>
+ * positive logical channel number. Field-table arguments and clientProperties expose
+ * AMQP {@code 'x'} byte-string values as immutable {@link AmqpBytes} values (content-based
+ * equality) rather than mutable {@code byte[]} arrays.</p>
  */
 public sealed interface AmqpCommand {
 
@@ -596,18 +601,58 @@ public sealed interface AmqpCommand {
             if (key.getBytes(StandardCharsets.UTF_8).length > 255) {
                 throw new IllegalArgumentException(name + " key exceeds the 255-byte shortstr limit");
             }
-            Object value = Objects.requireNonNull(entry.getValue(), name + "." + key);
+            Object value = entry.getValue();
             if (value instanceof Map<?, ?> nested) {
                 @SuppressWarnings("unchecked")
                 Map<String, ?> stringKeyed = (Map<String, ?>) nested;
                 value = immutableTable(stringKeyed, name + "." + key, depth + 1);
-            } else if (!(value instanceof String || value instanceof Boolean
-                    || value instanceof Integer || value instanceof Long)) {
+            } else if (value instanceof List<?> list) {
+                value = immutableList(list, name + "." + key, depth + 1);
+            } else if (value instanceof byte[] bytes) {
+                value = new AmqpBytes(bytes);
+            } else if (value instanceof AmqpBytes bytes) {
+                value = new AmqpBytes(bytes.bytes());
+            } else if (value != null && !(value instanceof String || value instanceof Boolean
+                    || value instanceof Byte || value instanceof Short
+                    || value instanceof Integer || value instanceof Long
+                    || value instanceof Float || value instanceof Double
+                    || value instanceof BigDecimal)) {
                 throw new IllegalArgumentException("Unsupported AMQP table value for " + name + "."
                         + key + ": " + value.getClass().getName());
             }
             copy.put(key, value);
         }
         return Collections.unmodifiableMap(copy);
+    }
+
+    private static List<Object> immutableList(List<?> source, String name, int depth) {
+        if (depth > AmqpConstants.MAX_FIELD_TABLE_NESTING_DEPTH) {
+            throw new IllegalArgumentException(name + " field-table nesting depth " + depth
+                    + " exceeds local limit " + AmqpConstants.MAX_FIELD_TABLE_NESTING_DEPTH);
+        }
+        List<Object> copy = new ArrayList<>(source.size());
+        for (Object item : source) {
+            if (item instanceof Map<?, ?> nested) {
+                @SuppressWarnings("unchecked")
+                Map<String, ?> stringKeyed = (Map<String, ?>) nested;
+                copy.add(immutableTable(stringKeyed, name, depth + 1));
+            } else if (item instanceof List<?> nested) {
+                copy.add(immutableList(nested, name, depth + 1));
+            } else if (item instanceof byte[] bytes) {
+                copy.add(new AmqpBytes(bytes));
+            } else if (item instanceof AmqpBytes bytes) {
+                copy.add(new AmqpBytes(bytes.bytes()));
+            } else if (item == null || item instanceof String || item instanceof Boolean
+                    || item instanceof Byte || item instanceof Short
+                    || item instanceof Integer || item instanceof Long
+                    || item instanceof Float || item instanceof Double
+                    || item instanceof BigDecimal) {
+                copy.add(item);
+            } else {
+                throw new IllegalArgumentException("Unsupported AMQP table array value for " + name
+                        + ": " + item.getClass().getName());
+            }
+        }
+        return Collections.unmodifiableList(copy);
     }
 }

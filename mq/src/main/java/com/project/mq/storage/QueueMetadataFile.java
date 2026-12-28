@@ -47,7 +47,7 @@ final class QueueMetadataFile {
         Path file = path(directory);
         byte[] encoded;
         try {
-            encoded = Files.readAllBytes(file);
+            encoded = StorageFiles.readAllBytes(file);
         } catch (NoSuchFileException missing) {
             return Optional.empty();
         }
@@ -58,7 +58,7 @@ final class QueueMetadataFile {
         byte[] encoded = encode(definition);
         Path temporary = temporaryPath(directory);
         Path target = path(directory);
-        try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE,
+        try (FileChannel channel = StorageFiles.open(temporary, StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
             ByteBuffer source = ByteBuffer.wrap(encoded);
             while (source.hasRemaining()) {
