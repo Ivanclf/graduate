@@ -73,7 +73,7 @@ _KAFKA_SUMMARY = re.compile(
     r"(?P<p99>\d+) ms 99th, (?P<p999>\d+) ms 99\.9th\."
 )
 _KAFKA_METRIC = re.compile(
-    r"^producer-metrics:([a-z0-9.-]+):\{[^}\r\n]+\}\s*:\s*([^\r\n]+)$", re.MULTILINE
+    r"^producer-metrics:([a-z0-9.-]+):\{[^}\r\n]+\}\s*:\s*([^\r\n]+)\r?$", re.MULTILINE
 )
 
 
@@ -131,8 +131,10 @@ def parse_kafka_log(text: str) -> dict[str, Any]:
     for name, raw_value in _KAFKA_METRIC.findall(text):
         if name in wanted_metrics:
             value = _number(raw_value.strip())
-            metrics.setdefault(name, value)
-    return {
+            if name in metrics:
+                raise ValueError(f"duplicate Kafka metric: {name}")
+            metrics[name] = value
+    result = {
         "records": int(match.group("records")),
         "throughput_msg_s": _number(match.group("rate")),
         "reported_mib_s": _number(match.group("mib")),
@@ -144,18 +146,42 @@ def parse_kafka_log(text: str) -> dict[str, Any]:
         "p999_ms": float(int(match.group("p999"))),
         "metrics": metrics,
     }
+    if not (result["p50_ms"] <= result["p95_ms"] <= result["p99_ms"]
+            <= result["p999_ms"] <= result["max_latency_ms"]
+            and result["avg_latency_ms"] <= result["max_latency_ms"]):
+        raise ValueError("inconsistent Kafka latency summary")
+    return result
 
 
-def parse_probe_log(text: str) -> dict[str, Any]:
+def parse_probe_log(text: str, expected_kind: str | None = None) -> dict[str, Any]:
     """Parse the final key=value lines emitted by either readiness probe."""
+    kinds = [line.strip().partition("=")[2] for line in text.splitlines()
+             if line.lstrip().startswith("PROBE_KIND=")]
+    if expected_kind is not None and kinds != [expected_kind]:
+        raise ValueError(f"expected one {expected_kind} probe, got {kinds!r}")
+    if kinds and kinds not in (["amqp"], ["kafka"]):
+        raise ValueError(f"invalid probe kind: {kinds!r}")
+    records = [line for line in text.splitlines() if line.lstrip().startswith("status=")]
+    if len(records) != 1:
+        raise ValueError(f"expected one probe status line, got {len(records)}")
     fields: dict[str, str] = {}
-    for key, value in re.findall(r"(?:^|\s)([A-Za-z_]+)=([^\s]+)", text):
+    for key, value in re.findall(r"(?:^|\s)([A-Za-z_]+)=([^\s]+)", records[0]):
+        if key in fields:
+            raise ValueError(f"duplicate probe field: {key}")
         fields[key] = value
     if fields.get("status") != "ready":
         raise ValueError(f"probe not ready: status={fields.get('status')!r}")
     for key in ("expected", "observed", "attempts", "elapsed_probe_ms"):
-        if key not in fields or not re.fullmatch(r"-?\d+", fields[key]):
-            raise ValueError(f"probe output missing integer {key!r}")
+        if key not in fields or not re.fullmatch(r"[0-9]+", fields[key]):
+            raise ValueError(f"probe output missing nonnegative integer {key!r}")
+    if int(fields["attempts"]) < 1 or int(fields["observed"]) != int(fields["expected"]):
+        raise ValueError("inconsistent ready probe count or attempts")
+    offsets = "beginning" in fields or "end" in fields
+    if kinds == ["amqp"] and offsets:
+        raise ValueError("unexpected Kafka offsets in AMQP probe")
+    if kinds == ["kafka"] or offsets:
+        if fields.get("beginning") != "0" or fields.get("end") != fields["observed"]:
+            raise ValueError("inconsistent Kafka probe offsets")
     return {
         "status": fields["status"],
         "expected": int(fields["expected"]),
@@ -269,7 +295,9 @@ def verify(root: pathlib.Path) -> Audit:
                         f"{tag}: matrix coordinate is declared")
             audit.check(_i(row, "messages_requested") == messages, f"{tag}: messages_requested={messages}")
             audit.check(_i(row, "producer_exit_code") == 0, f"{tag}: producer exited zero")
-            audit.check(row["queue_or_topic"].startswith("t11-"), f"{tag}: own queue/topic name")
+            expected_target = f"t11-{run['run_tag']}-{system}-s{size}-r{round_number}"
+            audit.check(row["queue_or_topic"] == expected_target, f"{tag}: expected {expected_target}")
+            audit.check(None not in row, f"{tag}: no extra CSV columns")
             expected_logs = {
                 "producer_log": f"logs/producer-{system}-{size}-r{round_number}.log",
                 "recovery_log": f"logs/recovery-{system}-{size}-r{round_number}.log",
@@ -379,8 +407,9 @@ def verify(root: pathlib.Path) -> Audit:
                         f"{tag}: prekill and recovery logs must be distinct files")
             prekill_text = prekill_path.read_text(encoding="utf-8-sig", errors="strict")
             recovery_text = recovery_path.read_text(encoding="utf-8-sig", errors="strict")
-            before_probe = parse_probe_log(prekill_text)
-            after_probe = parse_probe_log(recovery_text)
+            probe_kind = "kafka" if system == "kafka" else "amqp"
+            before_probe = parse_probe_log(prekill_text, probe_kind)
+            after_probe = parse_probe_log(recovery_text, probe_kind)
             audit.check(before_probe["expected"] == messages and before_probe["observed"] == messages,
                         f"{tag}: pre-kill probe observed exactly {messages}")
             audit.check(after_probe["expected"] == messages and after_probe["observed"] == messages,
@@ -459,11 +488,12 @@ def write_verification(root: pathlib.Path, audit: Audit, run_meta: dict[str, Any
         f"checks={audit.checks}",
         f"failures={len(audit.failures)}",
     ]
-    if run_meta:
+    if isinstance(run_meta, dict):
+        sizes = run_meta.get("message_sizes")
         lines.extend((
             f"run_id={run_meta.get('run_id', '')}",
             f"rounds={run_meta.get('rounds', '')}",
-            f"message_sizes={'|'.join(str(x) for x in run_meta.get('message_sizes', []))}",
+            f"message_sizes={'|'.join(map(str, sizes)) if isinstance(sizes, list) else ''}",
             f"messages_per_round={run_meta.get('messages_per_round', '')}",
         ))
     lines.append("scope=unmodified producer/probe stdout, raw counters and every derived row; summary recomputed from verified rows")

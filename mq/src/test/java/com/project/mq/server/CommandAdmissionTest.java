@@ -23,6 +23,60 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CommandAdmissionTest {
+    @Test
+    void concurrentGuardsShareOneByteLimitAndReplayEveryDeferredFrame() throws Exception {
+        var properties = new AmqpServerProperties();
+        properties.setFrameMax(1 << 20);
+        var admission = new CommandAdmission(properties);
+        var body = new AmqpFrame(AmqpFrameType.BODY, 1,
+                new byte[(1 << 20) - AmqpConstants.FRAME_OVERHEAD]);
+        var channels = new java.util.ArrayList<EmbeddedChannel>();
+        var start = new java.util.concurrent.CyclicBarrier(8);
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+            var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 0; i < 8; i++) {
+                var channel = new EmbeddedChannel(admission.guard(new AmqpConnectionHandler(properties)));
+                channels.add(channel);
+                futures.add(workers.submit(() -> {
+                    for (int j = 0; j < 12; j++) {
+                        start.await(5, TimeUnit.SECONDS);
+                        channel.writeInbound(body);
+                    }
+                    return null;
+                }));
+            }
+            for (var future : futures) future.get(10, TimeUnit.SECONDS);
+            int admitted = channels.stream().mapToInt(ch -> ch.inboundMessages().size()).sum();
+            assertEquals(64, admitted, "the global window is 64 MiB including frame overhead");
+            int total = 0;
+            for (var channel : channels) total += releaseAll(channel);
+            for (var channel : channels) {
+                channel.runPendingTasks();
+                total += releaseAll(channel);
+            }
+            assertEquals(96, total);
+        } finally {
+            for (var channel : channels) channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void trackingAndReleasingRequestsNeverHashesTheirPayload() {
+        var channel = new EmbeddedChannel(new CommandAdmission().guard(
+                new AmqpConnectionHandler(new AmqpServerProperties())));
+        Object payload = new Object() {
+            @Override public int hashCode() {
+                throw new AssertionError("request tracking traversed payload");
+            }
+        };
+        try {
+            channel.writeInbound(payload, payload);
+            assertEquals(2, releaseAll(channel));
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
     private static EmbeddedChannel open(AmqpServerProperties properties, AmqpBroker broker,
                                         ChannelOutboundHandlerAdapter outbound) {
         var handler = new AmqpConnectionHandler(properties, System::nanoTime, broker);

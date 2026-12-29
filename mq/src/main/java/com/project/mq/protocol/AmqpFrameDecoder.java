@@ -232,7 +232,7 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
         if (frame.type() != AmqpFrameType.METHOD || frame.channel() != 0) {
             return;
         }
-        byte[] payload = frame.payload();
+        byte[] payload = frame.payloadView();
         if (payload.length < 12
                 || (((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF)) != AmqpMethod.CONNECTION_TUNE_OK.classId()
                 || (((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF)) != AmqpMethod.CONNECTION_TUNE_OK.methodId()) {

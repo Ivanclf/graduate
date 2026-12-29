@@ -51,8 +51,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Server-wide in-memory queues and per-channel delivery state for T03.
@@ -345,7 +345,7 @@ final class AmqpBroker {
             pending = List.copyOf(pendingStorageDeletes.values());
         }
         for (PendingStorageDelete task : pending) {
-            if (System.nanoTime() - task.nextAttemptNanos < 0) continue;
+            if (task.attempts > 0 && System.nanoTime() - task.nextAttemptNanos < 0) continue;
             try (var op = enter(-1, null, task.name)) {
                 if (pendingStorageDeletes.get(task.name) != task) continue;
                 QueueState live = queues.get(task.name);
@@ -539,9 +539,13 @@ final class AmqpBroker {
     }
 
     private boolean canReserveDeliveryBytes(ChannelSession session, Consumer consumer, Message message) {
+        return canReserveDeliveryBytes(session, consumer, message.accountedBytes);
+    }
+
+    private boolean canReserveDeliveryBytes(ChannelSession session, Consumer consumer, long bytes) {
         long reserved = consumer == null
                 ? session.outstandingDeliveryBytes : consumer.outstandingDeliveryBytes;
-        return reserved == 0 || message.accountedBytes <= memoryHighWatermarkBytes - reserved;
+        return reserved == 0 || bytes <= memoryHighWatermarkBytes - reserved;
     }
 
     private long currentStorageBytes() {
@@ -776,6 +780,14 @@ final class AmqpBroker {
     private Message head(QueueState queue, ChannelSession session, Consumer consumer) {
         Message range = queue.ready.getFirst();
         if (range.coldEnd == 0) return range;
+        // The first sequence in a cold range is immutable. Keep just its sizes
+        // when a consumer cannot receive it, so other candidates need no disk probe.
+        if (range.coldHeaderBytes != 0) {
+            if (consumer != null && (long) range.coldHeaderBytes + AmqpConstants.FRAME_OVERHEAD
+                    > session.sink.maxFrameSize()) return null;
+            long charge = range.loadBytes + (range.extraMessages() == 0 ? range.accountedBytes : 0);
+            if (!canReserveDeliveryBytes(session, consumer, charge)) return null;
+        }
         if (!coldReadFitsHeap()) {
             if (consumer != null) coldWaiters.add(queue);
             return null;
@@ -798,42 +810,40 @@ final class AmqpBroker {
             return null;
         }
         Message loaded;
-        long[] cacheAfterRead = {coldReadCacheBytes};
         try {
             loaded = disk(() -> {
                 coldReader.lock();
-                // Another cold read may have completed while this one waited for the
-                // shared reader lock. Re-check the heap guard under the state lock so
-                // concurrent queues cannot each pass the pre-check and then OOM.
+                // Recheck after waiting for the shared cursor. Reserve the peak under
+                // the state lock, then let unrelated queues run during file I/O.
                 state.lock();
                 try {
-                        if (!coldReadFitsHeap()) {
+                    if (!coldReadFitsHeap()) {
                         if (consumer != null) coldWaiters.add(queue);
                         return null;
                     }
-                    if (coldCursor != queue.log) {
-                        if (coldCursor != null) coldCursor.releaseReadCursor();
-                        coldCursor = queue.log;
-                    }
                     coldReadInFlightBytes = coldReadUpperBound();
-                    try {
-                        return readMessage(queue, range.logSequence);
-                    } finally {
-                        coldReadInFlightBytes = 0;
-                    }
                 } finally {
-                    cacheAfterRead[0] = queue.log.readCacheBytes();
                     state.unlock();
                 }
+                if (coldCursor != queue.log) {
+                    if (coldCursor != null) coldCursor.releaseReadCursor();
+                    coldCursor = queue.log;
+                }
+                return readMessage(queue, range.logSequence);
             });
         } catch (IOException failure) {
-            updateColdReadCache(cacheAfterRead[0]);
             throw AmqpProtocolException.internalError("cannot read durable queue '" + queue.name + "'");
         } finally {
-            if (coldReader.isHeldByCurrentThread()) coldReader.unlock();
+            // disk() has reacquired state. Publish the cache charge before another
+            // reader can take the cursor or another publisher can reserve memory.
+            if (coldReader.isHeldByCurrentThread()) {
+                coldReadInFlightBytes = 0;
+                coldReader.unlock();
+                updateColdReadCache(coldCursor == null ? 0 : coldCursor.readCacheBytes());
+            }
         }
         if (loaded == null) return null;
-        updateColdReadCache(cacheAfterRead[0]);
+        range.coldHeaderBytes = loaded.header.length;
         range.loadBytes = loaded.accountedBytes - (range.extraMessages() == 0 ? range.accountedBytes : 0);
         if (!session.sink.isWritable() || !canReserveDeliveryBytes(session, consumer, loaded)
                 || (consumer != null && !headerFits(session, loaded))) return null;
@@ -966,29 +976,19 @@ final class AmqpBroker {
         private static void observeWrites(WriteFence methodWrite, WriteFence contentWrite,
                                           Runnable success, java.util.function.Consumer<Throwable> failure) {
             AtomicInteger remaining = new AtomicInteger(2);
-            AtomicReference<Throwable> firstFailure = new AtomicReference<>();
-            java.util.concurrent.atomic.AtomicBoolean completed =
-                    new java.util.concurrent.atomic.AtomicBoolean();
+            AtomicBoolean completed = new AtomicBoolean();
+            // Success requires both writes. Failure must release the session even
+            // if the other write remains blocked indefinitely.
             Runnable completeOne = () -> {
-                if (remaining.decrementAndGet() != 0 || !completed.compareAndSet(false, true)) {
-                    return;
+                if (remaining.decrementAndGet() != 0 || !completed.compareAndSet(false, true)) return;
+                try {
+                    success.run();
+                } catch (RuntimeException | Error thrown) {
+                    failure.accept(thrown);
                 }
-                Throwable error = firstFailure.get();
-                if (error == null) {
-                    try {
-                        success.run();
-                        return;
-                    } catch (RuntimeException | Error thrown) {
-                        // A throwing success callback must still release the session through
-                        // the failure path; the sibling write's later completion is ignored.
-                        error = thrown;
-                    }
-                }
-                failure.accept(error);
             };
             java.util.function.Consumer<Throwable> failedPart = error -> {
-                firstFailure.compareAndSet(null, error);
-                completeOne.run();
+                if (completed.compareAndSet(false, true)) failure.accept(error);
             };
             methodWrite.onComplete(completeOne, failedPart);
             contentWrite.onComplete(completeOne, failedPart);
@@ -1294,6 +1294,7 @@ final class AmqpBroker {
 
         private final long coldEnd;
         private long loadBytes;
+        private int coldHeaderBytes;
 
         private Message(String queue, long first, long end) {
             exchange = "";
@@ -1457,12 +1458,8 @@ final class AmqpBroker {
                     try {
                         String declared = name;
                         current.get().names.add(declared);
-                        log = disk(() -> {
-                            QueueLog opened = logStore.openQueue(declared);
-                            logStore.registerDurableQueue(new QueueDefinition(declared, command.exclusive(),
-                                    command.autoDelete(), command.arguments()));
-                            return opened;
-                        });
+                        log = disk(() -> logStore.openDurableQueue(new QueueDefinition(declared,
+                                command.exclusive(), command.autoDelete(), command.arguments())));
                     } catch (IOException failure) {
                         throw AmqpProtocolException.internalError(
                                 "cannot open durable queue log for '" + name + "'");
@@ -1504,12 +1501,19 @@ final class AmqpBroker {
             QueueState queue = requireQueue(session, name, command.method());
             long count = queue.depth();
             List<AckRange> ranges = new ArrayList<>();
+            // Fold contiguous ready records in one pass. Requeues can move
+            // backwards and outstanding deliveries leave gaps that must survive.
+            long start = -1;
+            long end = -1;
             for (Message message : queue.ready) {
-                if (message.logSequence >= 0) {
-                    ranges.add(new AckRange(message.logSequence,
-                            message.coldEnd == 0 ? message.logSequence + 1 : message.coldEnd));
+                if (message.logSequence < 0) continue;
+                if (message.logSequence != end) {
+                    if (start >= 0) ranges.add(new AckRange(start, end));
+                    start = message.logSequence;
                 }
+                end = message.coldEnd == 0 ? message.logSequence + 1 : message.coldEnd;
             }
+            if (start >= 0) ranges.add(new AckRange(start, end));
             if (queue.log != null && !ranges.isEmpty()) {
                 try {
                     writeDisk(() -> queue.log.purgeRanges(ranges));
@@ -2459,7 +2463,15 @@ final class AmqpBroker {
                 int index = (queue.nextConsumer + offset) % size;
                 Consumer candidate = queue.consumers.get(index);
                 if (!hasCredit(candidate)) continue;
-                Message next = head(queue, candidate.channel, candidate);
+                Message next;
+                try {
+                    next = head(queue, candidate.channel, candidate);
+                } catch (AmqpProtocolException failure) {
+                    // A publish or settlement on another connection may have
+                    // triggered this push. The failed read did not remove the head.
+                    failSession(candidate.channel, failure);
+                    return false;
+                }
                 if (next != null && headerFits(candidate.channel, next)
                         && canReserveDeliveryBytes(candidate.channel, candidate, next)) {
                     chosen = candidate;

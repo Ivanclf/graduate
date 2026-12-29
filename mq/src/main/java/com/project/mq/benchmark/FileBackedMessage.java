@@ -178,28 +178,26 @@ final class FileBackedMessage {
             return List.of();
         }
         int maxPayload = frameMax - AmqpConstants.FRAME_OVERHEAD;
-        List<BodyFramePlan> plans = new ArrayList<>((bodyBytes + maxPayload - 1) / maxPayload);
+        List<BodyFramePlan> plans = new ArrayList<>(1 + (bodyBytes - 1) / maxPayload);
+        // Both streams advance in logical body order. Carry the partially consumed
+        // slice across frame boundaries instead of scanning the prefix again.
+        var sources = sourceSlices.iterator();
+        PayloadSlice source = sources.next();
+        long consumed = 0;
         for (int offset = 0; offset < bodyBytes; ) {
             int payloadLength = Math.min(maxPayload, bodyBytes - offset);
             int frameEnd = offset + payloadLength;
             List<PayloadSlice> pieces = new ArrayList<>();
-            long sourceStart = 0;
-            for (PayloadSlice source : sourceSlices) {
-                long sourceEnd = sourceStart + source.length();
-                long overlapStart = Math.max(offset, sourceStart);
-                long overlapEnd = Math.min(frameEnd, sourceEnd);
-                if (overlapEnd > overlapStart) {
-                    pieces.add(new PayloadSlice(source.position() + overlapStart - sourceStart,
-                            overlapEnd - overlapStart));
+            int remaining = payloadLength;
+            while (remaining > 0) {
+                if (consumed == source.length()) {
+                    source = sources.next();
+                    consumed = 0;
                 }
-                sourceStart = sourceEnd;
-                if (sourceStart >= frameEnd) {
-                    break;
-                }
-            }
-            if (pieces.isEmpty()) {
-                throw new IllegalArgumentException("source payload slices do not cover body range "
-                        + offset + ".." + frameEnd);
+                int take = (int) Math.min(remaining, source.length() - consumed);
+                pieces.add(new PayloadSlice(source.position() + consumed, take));
+                consumed += take;
+                remaining -= take;
             }
             plans.add(new BodyFramePlan(offset, payloadLength, pieces));
             offset = frameEnd;

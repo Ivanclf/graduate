@@ -433,16 +433,17 @@ function Parse-KafkaProducerLog([string]$Text) {
     $m = $matches[0]
     $metrics = @{}
     $wantedMetrics = @("records-per-request-avg", "record-queue-time-avg", "request-latency-avg", "batch-size-avg")
-    foreach ($metric in [regex]::Matches($Text, "(?m)^producer-metrics:([a-z0-9.-]+):\{[^}\r\n]+\}\s*:\s*([^\r\n]+)$")) {
+    foreach ($metric in [regex]::Matches($Text, "(?m)^producer-metrics:([a-z0-9.-]+):\{[^}\r\n]+\}\s*:\s*([^\r\n]+)\r?$")) {
         $name = $metric.Groups[1].Value
         if ($wantedMetrics -contains $name) {
+            if ($metrics.ContainsKey($name)) { throw "duplicate Kafka metric: $name" }
             $metrics[$name] = (ConvertTo-DoubleInvariant $metric.Groups[2].Value.Trim())
         }
     }
     foreach ($needed in $wantedMetrics) {
         if (-not $metrics.ContainsKey($needed)) { throw "Kafka producer metrics missing $needed" }
     }
-    return @{
+    $result = @{
         records = [int]$m.Groups[1].Value
         throughput = ConvertTo-DoubleInvariant $m.Groups[2].Value
         avg = ConvertTo-DoubleInvariant $m.Groups[3].Value
@@ -456,14 +457,40 @@ function Parse-KafkaProducerLog([string]$Text) {
         request_avg = $metrics["request-latency-avg"]
         batch_avg = $metrics["batch-size-avg"]
     }
+    if ($result.p50 -gt $result.p95 -or $result.p95 -gt $result.p99 -or
+        $result.p99 -gt $result.p999 -or $result.p999 -gt $result.max -or $result.avg -gt $result.max) {
+        throw "inconsistent Kafka latency summary"
+    }
+    return $result
 }
 
-function Parse-ProbeOutput([string]$Text, [int]$Expected) {
-    $fields = @{}
-    foreach ($match in [regex]::Matches($Text, "(?:^|\s)([A-Za-z_]+)=([^\s]+)")) {
-        $fields[$match.Groups[1].Value] = $match.Groups[2].Value
+function Parse-ProbeOutput([string]$Text, [int]$Expected, [string]$ExpectedKind) {
+    $kinds = [regex]::Matches($Text, "(?m)^[ \t]*PROBE_KIND=([^\r\n]*)")
+    $kind = if ($kinds.Count) { $kinds[0].Groups[1].Value.Trim() } else { "" }
+    if ($kinds.Count -gt 1 -or ($kinds.Count -and $kind -cnotin @("amqp", "kafka")) -or
+        ($ExpectedKind -and $kind -cne $ExpectedKind)) {
+        throw "invalid or mismatched probe kind"
     }
-    if ($fields["status"] -ne "ready") { throw "probe not ready: $Text" }
+    $records = [regex]::Matches($Text, "(?m)^[ \t]*status=[^\r\n]*")
+    if ($records.Count -ne 1) { throw "expected one probe status line, got $($records.Count)" }
+    $fields = @{}
+    foreach ($match in [regex]::Matches($records[0].Value, "(?:^|\s)([A-Za-z_]+)=([^\s]+)")) {
+        $key = $match.Groups[1].Value
+        if ($fields.ContainsKey($key)) { throw "duplicate probe field: $key" }
+        $fields[$key] = $match.Groups[2].Value
+    }
+    if ($fields["status"] -cne "ready") { throw "probe not ready: $Text" }
+    foreach ($key in @("expected", "observed", "attempts", "elapsed_probe_ms")) {
+        if ($fields[$key] -notmatch '^[0-9]+$') { throw "invalid probe field: $key" }
+    }
+    if ([int]$fields["attempts"] -lt 1) { throw "invalid probe attempt count" }
+    $offsets = $fields.ContainsKey("beginning") -or $fields.ContainsKey("end")
+    if ($kind -eq "amqp" -and $offsets) { throw "unexpected Kafka offsets in AMQP probe" }
+    if ($kind -eq "kafka" -or $offsets) {
+        if ($fields["beginning"] -ne "0" -or $fields["end"] -ne $fields["observed"]) {
+            throw "inconsistent Kafka probe offsets"
+        }
+    }
     if ([int]$fields["expected"] -ne $Expected -or [int]$fields["observed"] -ne $Expected) {
         throw "probe count mismatch: expected $Expected, output $Text"
     }
@@ -492,7 +519,7 @@ function Invoke-AmqpProbeSync {
     $code = Invoke-NativeToUtf8Log $DockerCli $probeArgs $LogPath
     if ($code -ne 0) { throw "AMQP pre-kill probe exited $code; see $LogPath" }
     $text = [IO.File]::ReadAllText($LogPath, [Text.Encoding]::UTF8)
-    return Parse-ProbeOutput $text $Expected
+    return Parse-ProbeOutput $text $Expected "amqp"
 }
 
 function Start-AmqpRecoveryProbe {
@@ -523,7 +550,7 @@ function Invoke-KafkaProbeSync {
     $code = Invoke-NativeToUtf8Log $DockerCli $probeArgs $LogPath
     if ($code -ne 0) { throw "Kafka pre-kill probe exited $code; see $LogPath" }
     $text = [IO.File]::ReadAllText($LogPath, [Text.Encoding]::UTF8)
-    return Parse-ProbeOutput $text ([int]$Expected)
+    return Parse-ProbeOutput $text ([int]$Expected) "kafka"
 }
 
 function Start-KafkaRecoveryProbe {
@@ -1317,7 +1344,8 @@ recovery_definition=host monotonic time from issuing docker start after SIGKILL 
                         Wait-ProbeReadyFile $probeRun.Process $startedSentinel $restartSw "$system recovery"
                         $recoveryMs = $restartSw.Elapsed.TotalMilliseconds
                         $recoveryOut = Complete-ProbeProcess $probeRun.Process $probeRun.Tasks $recoveryLog ($recoveryLog + ".stderr.txt")
-                        $postProbe = Parse-ProbeOutput $recoveryOut $MessagesPerRound
+                        $probeKind = if ($system -eq "kafka") { "kafka" } else { "amqp" }
+                        $postProbe = Parse-ProbeOutput $recoveryOut $MessagesPerRound $probeKind
                         Stop-T11RecoveryProbe $probeRun
                         $probeRun = $null
                     } finally {

@@ -44,6 +44,73 @@ class OutboundWriteFailureTest {
     @TempDir
     Path tempDir;
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void failedDirectReplyTerminatesConnectionAndReleasesExclusiveQueue(boolean cancel) {
+        var props = properties();
+        var broker = new AmqpBroker(props);
+        var channel = open(props, broker, new ChannelOutboundHandlerAdapter() {
+            @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                if (msg instanceof AmqpFrame frame && frame.type() == AmqpFrameType.METHOD
+                        && AmqpCommandCodec.decode(frame) instanceof AmqpCommand.QueueDeclareOk) {
+                    if (cancel) promise.cancel(false);
+                    else promise.tryFailure(new IOException("declare-ok failed"));
+                } else ctx.write(msg, promise);
+            }
+        });
+        try {
+            var declare = new AmqpCommand.QueueDeclare(
+                    1, 0, "exclusive", false, false, true, false, false, Map.of());
+            channel.writeInbound(AmqpCommandCodec.encode(declare));
+            channel.runPendingTasks();
+            assertFalse(channel.isActive());
+            var other = broker.openChannel(Long.MAX_VALUE, 1, new NoopSink());
+            assertEquals("exclusive", broker.declare(other, declare).queue());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AmqpFrameType.class, names = {"METHOD", "HEADER"})
+    void failedDeliveryPartDoesNotWaitForStalledBody(AmqpFrameType part) {
+        var props = properties();
+        var broker = new AmqpBroker(props);
+        var blocker = new ChannelOutboundHandlerAdapter() {
+            boolean active;
+            ChannelPromise body;
+
+            @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                if (active && msg instanceof AmqpFrame frame && frame.type() == part) {
+                    promise.tryFailure(new IOException("failed " + part));
+                } else if (active && msg instanceof AmqpFrame frame && frame.type() == AmqpFrameType.BODY) {
+                    body = promise;
+                } else ctx.write(msg, promise);
+            }
+        };
+        var channel = open(props, broker, blocker);
+        try {
+            var declare = new AmqpCommand.QueueDeclare(1, 0, "stalled", false,
+                    false, false, false, false, Map.of());
+            channel.writeInbound(AmqpCommandCodec.encode(declare));
+            read(channel);
+            publishPersistent(channel, "stalled", "preserve");
+            blocker.active = true;
+            channel.writeInbound(AmqpCommandCodec.encode(new AmqpCommand.BasicGet(1, 0, "stalled", true)));
+            channel.runPendingTasks();
+            assertNotNull(blocker.body);
+            assertFalse(channel.isActive());
+            blocker.body.trySuccess();
+            channel.runPendingTasks();
+            var other = broker.openChannel(Long.MAX_VALUE, 1, new NoopSink());
+            assertEquals(1, broker.declare(other, declare).messageCount());
+            assertEquals(0, broker.resourceSnapshot().deliveryOutstandingBytes());
+        } finally {
+            if (blocker.body != null) blocker.body.trySuccess();
+            channel.finishAndReleaseAll();
+        }
+    }
+
     @Test
     void fragmentedGetFlushesMethodHeaderAndAllBodyFramesTogether() {
         var properties = properties();

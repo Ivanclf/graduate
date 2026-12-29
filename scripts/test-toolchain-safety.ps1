@@ -129,6 +129,7 @@ foreach ($name in $latestHelperScripts) {
 Write-Output "[3/4] T11 mock-Docker ownership and preflight checks"
 $t11Ast = $asts[(Join-Path $PSScriptRoot "t11-benchmark.ps1")]
 $t11FunctionNames = @(
+    "Parse-ProbeOutput", "Parse-KafkaProducerLog", "ConvertTo-DoubleInvariant",
     "Test-DockerResourceExists",
     "Get-T11OwnerFromLabelsJson",
     "Get-T11OwnerLabel",
@@ -339,6 +340,24 @@ function Invoke-DockerText {
 }
 
 Invoke-Expression $t11Defs
+
+$probeLine = "status=ready expected=4 observed=4 attempts=1 elapsed_probe_ms=5"
+Assert-True ((Parse-ProbeOutput $probeLine 4).observed -eq 4) "accept one complete probe"
+Assert-Throws { Parse-ProbeOutput "$probeLine`nstatus=ready" 4 } "reject merged probes"
+Assert-Throws { Parse-ProbeOutput "$probeLine attempts=2" 4 } "reject duplicate probe fields"
+Assert-Throws { Parse-ProbeOutput "status=ready expected=4 observed=4" 4 } "reject missing probe counters"
+Assert-Throws { Parse-ProbeOutput "$probeLine beginning=1 end=4" 4 } "reject inconsistent Kafka offsets"
+Assert-Throws { Parse-ProbeOutput "PROBE_KIND=amqp`n$probeLine" 4 "kafka" } "reject wrong probe kind"
+Assert-Throws { Parse-ProbeOutput "PROBE_KIND=kafka`n$probeLine" 4 "kafka" } "require Kafka offsets"
+Assert-True ((Parse-ProbeOutput "PROBE_KIND=kafka`r`n$probeLine beginning=0 end=4" 4 "kafka").observed -eq 4) "accept Kafka probe"
+$kafkaLine = "4 records sent, 4.0 records/sec (0.01 MB/sec), 4.00 ms avg latency, 7.00 ms max latency, 4 ms 50th, 5 ms 95th, 7 ms 99th, 7 ms 99.9th."
+$kafkaMetricLines = @("records-per-request-avg", "record-queue-time-avg", "request-latency-avg", "batch-size-avg") | ForEach-Object {
+    "producer-metrics:${_}:{client-id=perf-producer-client} : 1.000"
+}
+$kafkaText = (@($kafkaLine) + $kafkaMetricLines) -join "`r`n"
+Assert-True ((Parse-KafkaProducerLog $kafkaText).records -eq 4) "parse CRLF Kafka output"
+Assert-Throws { Parse-KafkaProducerLog ($kafkaText.Replace("5 ms 95th", "3 ms 95th")) } "reject reversed Kafka percentiles"
+Assert-Throws { Parse-KafkaProducerLog ($kafkaText + "`n" + $kafkaMetricLines[0]) } "reject duplicate Kafka metrics"
 
 $plannedContainer = "t11-$RunTag-mq-s1024-r1"
 $plannedVolume = "$plannedContainer-data"

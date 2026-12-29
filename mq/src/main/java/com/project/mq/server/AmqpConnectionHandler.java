@@ -40,7 +40,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -66,6 +65,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private final long connectionId = NEXT_CONNECTION_ID.incrementAndGet();
     private final AmqpServerProperties properties;
     private final LongSupplier clock;
+    private final long contentClockOrigin;
     private final AmqpBroker broker;
     private final java.util.concurrent.Executor cleanupExecutor;
     private final Map<Integer, AmqpBroker.ChannelSession> channels = new LinkedHashMap<>();
@@ -129,6 +129,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         this.negotiatedChannelMax = properties.getChannelMax();
         this.negotiatedFrameMax = properties.getFrameMax();
         long now = clock.getAsLong();
+        this.contentClockOrigin = now;
         this.lastInboundNanos = now;
         this.lastOutboundNanos = now;
     }
@@ -934,7 +935,14 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private ChannelFuture writeFrameLocked(ChannelHandlerContext context, AmqpFrame frame, boolean flush) {
         lastOutboundNanos = clock.getAsLong();
         ChannelFuture future = flush ? context.writeAndFlush(frame) : context.write(frame);
-        return accountOutput(context, future, frame.wireSize());
+        accountOutput(context, future, frame.wireSize());
+        // Standalone replies and heartbeats have no delivery fence to observe failure.
+        if (flush) {
+            future.addListener(done -> {
+                if (!done.isSuccess()) outboundFailed(context, done.cause());
+            });
+        }
+        return future;
     }
 
     private ChannelFuture accountOutput(ChannelHandlerContext context, ChannelFuture future, long bytes) {
@@ -1103,10 +1111,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
                 throw new IllegalArgumentException("Broker command for channel " + command.channel()
                         + " sent through channel " + channel);
             }
-            ChannelFuture future = AmqpConnectionHandler.this.send(context, command);
-            future.addListener(done -> {
-                if (!done.isSuccess()) outboundFailed(context, done.cause());
-            });
+            AmqpConnectionHandler.this.send(context, command);
         }
 
         @Override
@@ -1216,14 +1221,12 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             }
             return (success, failure) -> {
                 AtomicInteger remaining = new AtomicInteger(writes.size());
-                AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+                AtomicBoolean notified = new AtomicBoolean();
                 for (ChannelFuture future : writes) {
                     future.addListener(completed -> {
-                        if (!completed.isSuccess()) {
-                            firstFailure.compareAndSet(null, completed.cause());
-                        }
-                        if (remaining.decrementAndGet() == 0) {
-                            Throwable error = firstFailure.get();
+                        if (completed.isSuccess() && remaining.decrementAndGet() != 0) return;
+                        if (notified.compareAndSet(false, true)) {
+                            Throwable error = completed.cause();
                             Runnable complete = () -> completeOutbound(success, failure, error, context);
                             try {
                                 if (context.executor().inEventLoop()) complete.run();
@@ -1428,10 +1431,16 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         return result;
     }
 
+    // nanoTime has an arbitrary signed origin. Only elapsed values can be
+    // ordered directly and safely used with saturating deadline arithmetic.
+    private long contentTimeNanos() {
+        return clock.getAsLong() - contentClockOrigin;
+    }
+
     private void noteContentProgress(ChannelHandlerContext context, AmqpBroker.ChannelSession session) {
         if (session == null) return;
         if (state == State.OPEN && !session.isClosing() && session.isAwaitingContent()) {
-            long now = clock.getAsLong();
+            long now = contentTimeNanos();
             long timeout = properties.getPendingContentTimeout().toNanos();
             long idleDeadline = addCapped(now, timeout);
             ContentDeadline current = contentDeadlines.get(session.number());
@@ -1452,8 +1461,13 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             contentDeadlines.put(session.number(),
                     new ContentDeadline(idleDeadline, absoluteDeadline, now, paused,
                             absoluteCreatedAt, absoluteWhilePaused));
+            // Only this channel changed. An earlier timer can still recheck the
+            // whole map when it fires, without a full scan for every BODY frame.
+            if (contentTimeoutTask != null
+                    && contentTimeoutDueNanos <= Math.min(idleDeadline, absoluteDeadline)) return;
         } else {
             contentDeadlines.remove(session.number());
+            if (!contentDeadlines.isEmpty() && contentTimeoutTask != null) return;
         }
         rescheduleContentTimeout(context);
     }
@@ -1482,7 +1496,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
             return;
         }
         cancelContentTimeout();
-        long delay = Math.max(0, earliest - clock.getAsLong());
+        long delay = Math.max(0, earliest - contentTimeNanos());
         contentTimeoutDueNanos = earliest;
         contentTimeoutTask = context.executor().schedule(
                 () -> checkContentTimeouts(context), delay, TimeUnit.NANOSECONDS);
@@ -1492,7 +1506,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         contentTimeoutTask = null;
         contentTimeoutDueNanos = Long.MAX_VALUE;
         if (contentClockPaused || state != State.OPEN) return;
-        long now = clock.getAsLong();
+        long now = contentTimeNanos();
         int expiredChannel = -1;
         boolean expiredByLifetime = false;
         for (Iterator<Map.Entry<Integer, ContentDeadline>> iterator = contentDeadlines.entrySet().iterator();
@@ -1534,13 +1548,13 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
     private void pauseContentClock() {
         if (contentClockPaused) return;
         contentClockPaused = true;
-        contentPausedAtNanos = clock.getAsLong();
+        contentPausedAtNanos = contentTimeNanos();
         cancelContentTimeout();
     }
 
     private void resumeContentClock(ChannelHandlerContext context) {
         if (!contentClockPaused) return;
-        long now = clock.getAsLong();
+        long now = contentTimeNanos();
         long pausedFor = Math.max(0, now - contentPausedAtNanos);
         for (Map.Entry<Integer, ContentDeadline> entry : contentDeadlines.entrySet()) {
             entry.getValue().shift(now, pausedFor);
@@ -1663,7 +1677,7 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
         long expiryNanos = TimeUnit.SECONDS.toNanos((long) heartbeatSeconds * 2);
         long expiresAt = lastInboundNanos + expiryNanos;
-        if (now >= expiresAt) {
+        if (now - expiresAt >= 0) {
             LOG.warn("connection={} missed heartbeat window: no inbound frame for {}s; closing",
                     connectionId, heartbeatSeconds * 2);
             state = State.CLOSED;
@@ -1673,15 +1687,16 @@ final class AmqpConnectionHandler extends SimpleChannelInboundHandler<Object> {
         }
         long halfPeriodNanos = TimeUnit.SECONDS.toNanos(heartbeatSeconds) / 2;
         long sendAt = lastOutboundNanos + halfPeriodNanos;
-        if (now >= sendAt) {
+        if (now - sendAt >= 0) {
             lastOutboundNanos = now;
             LOG.debug("connection={} SEND heartbeat channel=0", connectionId);
             synchronized (outboundLock) {
                 writeFrameLocked(context, AmqpFrame.heartbeat(), true);
             }
+            if (outboundFailure.get()) return;
             sendAt = now + halfPeriodNanos;
         }
-        long nextWakeup = Math.min(expiresAt, sendAt) - now;
+        long nextWakeup = Math.min(expiresAt - now, sendAt - now);
         heartbeatTask = context.channel().eventLoop().schedule(
                 () -> heartbeatTick(context), nextWakeup, TimeUnit.NANOSECONDS);
     }

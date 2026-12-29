@@ -86,6 +86,24 @@ class IncompleteContentTimeoutTest {
     }
 
     @Test
+    void contentDeadlineSurvivesNanoTimeWraparound() {
+        clock.advance(Long.MAX_VALUE - TimeUnit.SECONDS.toNanos(10), TimeUnit.NANOSECONDS);
+        open(true);
+        try {
+            startContent(100);
+            advance(10_000);
+            assertTrue(channel.isActive());
+            advance(49_999);
+            assertTrue(channel.isActive());
+            advance(1);
+            assertFalse(channel.isActive());
+            assertEquals(0, broker.resourceSnapshot().assemblingBytes());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     void incompleteContentTimesOutAndReleasesAssemblyBudget() {
         open(true);
         try {

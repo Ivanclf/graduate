@@ -33,6 +33,23 @@ class QueueLogAckTest {
     Path tempDir;
 
     @Test
+    void uncheckedCheckpointFailureOnCloseStillReleasesTheWriter() throws Exception {
+        Path directory = tempDir.resolve("close-retry");
+        QueueLog log = new QueueLog(directory, THREE_SEGMENTS, stage -> {
+            throw new IllegalStateException("checkpoint interrupted");
+        });
+        log.append(message(1));
+        assertThrows(IllegalStateException.class, () -> log.acknowledge(0));
+        assertThrows(IllegalStateException.class, log::close);
+        assertFalse(log.isOpen());
+        log.close();
+        try (var recovered = new QueueLog(directory, THREE_SEGMENTS)) {
+            assertTrue(recovered.read(0).isPresent());
+            assertFalse(recovered.isAcknowledged(0));
+        }
+    }
+
+    @Test
     void acknowledgementsLiveInSidecarRangesAndDoNotRewriteDataSegments() throws Exception {
         Path directory = tempDir.resolve("sidecar-ranges");
         List<MessageContent> messages = messages(12);

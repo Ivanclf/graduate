@@ -308,7 +308,7 @@ public final class SubscriberQueueManager implements AutoCloseable {
         if (failure == null) {
             return error;
         }
-        failure.addSuppressed(error);
+        if (failure != error) failure.addSuppressed(error);
         return failure;
     }
 }

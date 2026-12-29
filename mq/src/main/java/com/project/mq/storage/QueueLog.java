@@ -2,6 +2,7 @@ package com.project.mq.storage;
 
 import com.project.mq.protocol.AmqpFrame;
 
+import java.io.Closeable;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -957,54 +958,19 @@ public final class QueueLog implements AutoCloseable {
         if (closed) {
             return;
         }
-        IOException failure = null;
-        boolean ownsLockPath = false;
-        if (checkpointDirty || !obsoleteSegments.isEmpty()) {
-            try {
-                ownsLockPath = stillOwnsCurrentLockPath();
-            } catch (IOException probeFailure) {
-                failure = probeFailure;
-            }
-        }
-        // The deletion marker makes this generation unreachable; its checkpoint must not
-        // be resurrected while LogStore is wiping the directory.
-        if (failure == null
-                && !Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER), LinkOption.NOFOLLOW_LINKS)
-                && (checkpointDirty || !obsoleteSegments.isEmpty())
-                && ownsLockPath) {
-            try {
+        // Close in reverse order even if the final checkpoint or a channel close
+        // throws. The lock must outlive both file channels and the checkpoint.
+        try (Closeable lock = this::releaseWriterLock;
+             Closeable writer = this::closeAppendChannel;
+             Closeable reader = this::closeReader) {
+            if ((checkpointDirty || !obsoleteSegments.isEmpty())
+                    && stillOwnsCurrentLockPath()
+                    && !Files.isRegularFile(directory.resolve(LogStore.DELETION_MARKER),
+                            LinkOption.NOFOLLOW_LINKS)) {
                 completePendingAckWork();
-            } catch (IOException ackFailure) {
-                failure = ackFailure;
             }
-        }
-        closed = true;
-        try {
-            closeReader();
-        } catch (IOException closeFailure) {
-            if (failure == null) failure = closeFailure;
-            else failure.addSuppressed(closeFailure);
-        }
-        try {
-            closeAppendChannel();
-        } catch (IOException closeFailure) {
-            if (failure == null) {
-                failure = closeFailure;
-            } else {
-                failure.addSuppressed(closeFailure);
-            }
-        }
-        try {
-            releaseWriterLock();
-        } catch (IOException lockFailure) {
-            if (failure == null) {
-                failure = lockFailure;
-            } else {
-                failure.addSuppressed(lockFailure);
-            }
-        }
-        if (failure != null) {
-            throw failure;
+        } finally {
+            closed = true;
         }
     }
 
@@ -1318,7 +1284,6 @@ public final class QueueLog implements AutoCloseable {
                 continue;
             }
 
-            List<IndexEntry> fromDisk = readIndex(scannedSegment.indexPath(), scan.bytes());
             Segment segment = new Segment(scannedSegment.baseSequence(), scannedSegment.dataPath(),
                     scannedSegment.indexPath());
             segment.messageCount = scan.messageCount();
@@ -1330,7 +1295,7 @@ public final class QueueLog implements AutoCloseable {
             if (scan.discardedTailBytes() > 0 || segment.baseSequence + segment.messageCount > forcedThrough) {
                 dirty.add(segment);
             }
-            if (fromDisk != null && fromDisk.equals(scan.indexes())) {
+            if (indexMatches(scannedSegment.indexPath(), scan.indexes())) {
                 loaded++;
             } else {
                 writeIndexAtomically(scannedSegment.indexPath(), scan.indexes());
@@ -1385,7 +1350,7 @@ public final class QueueLog implements AutoCloseable {
             while (offset < fileSize) {
                 ParsedBatch parsed;
                 try {
-                    parsed = readBatch(channel, offset, fileSize, allowInvalidTail);
+                    parsed = readBatch(channel, offset, fileSize, false);
                     validationDecodes++;
                 } catch (InvalidBatchException invalid) {
                     if (!allowInvalidTail) {
@@ -1411,12 +1376,7 @@ public final class QueueLog implements AutoCloseable {
         return readBatch(channel, offset, limit, true);
     }
 
-    /**
-     * Reads one batch envelope and payload. Sealed segments only need the envelope fields,
-     * CRC and count during preflight; decoding every AMQP content frame there would make
-     * recovery O(log size) with large temporary objects for data that is validated again
-     * when it is actually read. The newest (possibly torn) segment still decodes fully.
-     */
+    /** Preflight validates every segment, but only actual reads need materialized messages. */
     private ParsedBatch readBatch(FileChannel channel, long offset, long limit, boolean decodeFrames)
             throws IOException {
         if (limit - offset < BATCH_HEADER_BYTES) {
@@ -1452,15 +1412,16 @@ public final class QueueLog implements AutoCloseable {
                 throw new InvalidBatchException("CRC-32C mismatch");
             }
             List<MessageContent> messages;
-            if (decodeFrames) {
-                try {
+            try {
+                if (decodeFrames) {
                     messages = FrameLogCodec.decodePayload(payload, messageCount);
-                } catch (RuntimeException malformed) {
-                    throw new InvalidBatchException("invalid AMQP content frames: " + malformed.getMessage(),
-                            malformed);
+                } else {
+                    FrameLogCodec.validatePayload(payload, messageCount);
+                    messages = java.util.Collections.nCopies(messageCount, null);
                 }
-            } else {
-                messages = java.util.Collections.nCopies(messageCount, (MessageContent) null);
+            } catch (RuntimeException malformed) {
+                throw new InvalidBatchException("invalid AMQP content frames: " + malformed.getMessage(),
+                        malformed);
             }
             return new ParsedBatch(messages, payloadLength);
         } catch (EOFException truncated) {
@@ -1509,45 +1470,49 @@ public final class QueueLog implements AutoCloseable {
         }
     }
 
-    private static List<IndexEntry> readIndex(Path indexFile, long segmentSize) throws IOException {
-        if (!Files.isRegularFile(indexFile, LinkOption.NOFOLLOW_LINKS)) {
-            return null;
-        }
-        byte[] bytes = StorageFiles.readAllBytes(indexFile);
-        if (bytes.length == 0 || bytes.length % INDEX_ENTRY_BYTES != 0) {
-            return null;
-        }
-        List<IndexEntry> entries = new ArrayList<>();
-        long previousSequence = -1;
-        long previousPosition = -1;
-        ByteBuffer source = ByteBuffer.wrap(bytes);
-        while (source.hasRemaining()) {
-            long sequence = source.getLong();
-            long position = source.getLong();
-            if (sequence < 0 || sequence <= previousSequence || position <= previousPosition
-                    || position < 0 || position >= segmentSize) {
-                return null;
+    private static ByteBuffer indexBuffer(int count) {
+        return ByteBuffer.allocate(Math.min(count, 512) * INDEX_ENTRY_BYTES);
+    }
+
+    /** Compare directly with the entries reconstructed from the authoritative log.
+     * An oversized or stale index must not dictate recovery memory use. */
+    private static boolean indexMatches(Path indexFile, List<IndexEntry> expected) throws IOException {
+        if (!Files.isRegularFile(indexFile, LinkOption.NOFOLLOW_LINKS)) return false;
+        try (FileChannel channel = StorageFiles.open(indexFile, StandardOpenOption.READ)) {
+            long length = (long) expected.size() * INDEX_ENTRY_BYTES;
+            if (channel.size() != length) return false;
+            ByteBuffer bytes = indexBuffer(expected.size());
+            int index = 0;
+            while (index < expected.size()) {
+                bytes.clear().limit((int) Math.min(bytes.capacity(), length - (long) index * INDEX_ENTRY_BYTES));
+                while (bytes.hasRemaining()) {
+                    if (channel.read(bytes) < 0) return false;
+                }
+                bytes.flip();
+                while (bytes.hasRemaining()) {
+                    IndexEntry entry = expected.get(index++);
+                    if (bytes.getLong() != entry.sequence || bytes.getLong() != entry.position) return false;
+                }
             }
-            entries.add(new IndexEntry(sequence, position));
-            previousSequence = sequence;
-            previousPosition = position;
+            return true;
         }
-        return List.copyOf(entries);
     }
 
     private static void writeIndexAtomically(Path indexFile, List<IndexEntry> entries) throws IOException {
         Path temporary = indexFile.resolveSibling(indexFile.getFileName() + ".tmp");
-        ByteBuffer bytes = ByteBuffer.allocate(entries.size() * INDEX_ENTRY_BYTES);
-        for (IndexEntry entry : entries) {
-            bytes.putLong(entry.sequence);
-            bytes.putLong(entry.position);
-        }
-        bytes.flip();
+        ByteBuffer bytes = indexBuffer(entries.size());
         try (FileChannel channel = StorageFiles.open(temporary, StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-            while (bytes.hasRemaining()) {
-                channel.write(bytes);
+            for (IndexEntry entry : entries) {
+                bytes.putLong(entry.sequence).putLong(entry.position);
+                if (!bytes.hasRemaining()) {
+                    bytes.flip();
+                    while (bytes.hasRemaining()) channel.write(bytes);
+                    bytes.clear();
+                }
             }
+            bytes.flip();
+            while (bytes.hasRemaining()) channel.write(bytes);
             channel.force(true);
         }
         try {

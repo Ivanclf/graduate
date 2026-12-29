@@ -82,9 +82,20 @@ final class FrameLogCodec {
      * missing body bytes, trailing partial frame or wrong count rejects the whole batch.
      */
     static List<MessageContent> decodePayload(byte[] payload, int expectedMessageCount) {
+        return parsePayload(payload, expectedMessageCount, true);
+    }
+
+    /** Recovery checks the same framing and message boundaries without retaining BODY copies. */
+    static void validatePayload(byte[] payload, int expectedMessageCount) {
+        parsePayload(payload, expectedMessageCount, false);
+    }
+
+    private static List<MessageContent> parsePayload(byte[] payload, int expectedMessageCount,
+                                                     boolean materialize) {
         if (expectedMessageCount <= 0) {
             throw new IllegalArgumentException("messageCount must be positive");
         }
+        int completed = 0;
         List<MessageContent> messages = new ArrayList<>();
         List<AmqpFrame> frames = new ArrayList<>();
         long bodyRemaining = -1;
@@ -113,27 +124,21 @@ final class FrameLogCodec {
             if ((payload[(int) frameEnd] & 0xFF) != AmqpConstants.FRAME_END) {
                 throw new IllegalArgumentException("invalid frame-end at payload offset " + frameEnd);
             }
-            byte[] opaque = Arrays.copyOfRange(payload, position + 7, (int) frameEnd);
-            AmqpFrame frame = AmqpFrame.fromOwnedPayload(
-                    AmqpFrameType.find(typeValue).orElseThrow(), channel, opaque);
-            position += 8 + (int) size;
-
-            if (frame.type() == AmqpFrameType.HEADER) {
-                if (!frames.isEmpty()) {
+            boolean header = typeValue == AmqpConstants.FRAME_HEADER;
+            AmqpFrame frame = null;
+            if (header || materialize) {
+                frame = AmqpFrame.fromOwnedPayload(header ? AmqpFrameType.HEADER : AmqpFrameType.BODY,
+                        channel, Arrays.copyOfRange(payload, position + 7, (int) frameEnd));
+            }
+            position = (int) frameEnd + 1;
+            if (header) {
+                if (bodyRemaining >= 0) {
                     throw new IllegalArgumentException("HEADER arrived before the previous message content ended");
                 }
-                AmqpContentHeader header = AmqpContentHeader.decode(frame);
-                frames.add(frame);
-                bodyRemaining = header.bodySize();
+                bodyRemaining = AmqpContentHeader.decode(frame).bodySize();
                 messageChannel = channel;
-                if (bodyRemaining == 0) {
-                    messages.add(new MessageContent(frames));
-                    frames = new ArrayList<>();
-                    messageChannel = -1;
-                    bodyRemaining = -1;
-                }
             } else {
-                if (frames.isEmpty()) {
+                if (bodyRemaining < 0) {
                     throw new IllegalArgumentException("BODY arrived before its content HEADER");
                 }
                 if (channel != messageChannel) {
@@ -143,27 +148,28 @@ final class FrameLogCodec {
                 if (size > bodyRemaining) {
                     throw new IllegalArgumentException("content BODY frames exceed the HEADER body-size");
                 }
-                frames.add(frame);
                 bodyRemaining -= size;
-                if (bodyRemaining == 0) {
-                    messages.add(new MessageContent(frames));
-                    frames = new ArrayList<>();
-                    messageChannel = -1;
-                    bodyRemaining = -1;
-                }
             }
-            if (messages.size() > expectedMessageCount) {
-                throw new IllegalArgumentException("batch contains more messages than its envelope count "
-                        + expectedMessageCount);
+            if (materialize) frames.add(frame);
+            if (bodyRemaining == 0) {
+                if (++completed > expectedMessageCount) {
+                    throw new IllegalArgumentException("batch contains more messages than its envelope count "
+                            + expectedMessageCount);
+                }
+                if (materialize) {
+                    messages.add(new MessageContent(frames));
+                    frames.clear();
+                }
+                bodyRemaining = -1;
             }
         }
-        if (!frames.isEmpty()) {
+        if (bodyRemaining >= 0) {
             throw new IllegalArgumentException("batch ended inside an AMQP message; " + bodyRemaining
                     + " BODY bytes remain");
         }
-        if (messages.size() != expectedMessageCount) {
+        if (completed != expectedMessageCount) {
             throw new IllegalArgumentException("batch envelope declares " + expectedMessageCount
-                    + " messages but the frames encode " + messages.size());
+                    + " messages but the frames encode " + completed);
         }
         return List.copyOf(messages);
     }

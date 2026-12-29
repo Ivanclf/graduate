@@ -79,6 +79,9 @@ final class SharedFileRegion extends AbstractReferenceCounted implements FileReg
             return 0L;
         }
         long written = file.transferTo(position + requestedPosition, remaining, target);
+        if (written == 0 && file.size() < position + count) {
+            throw new java.io.EOFException("file ended before the requested region was transferred");
+        }
         if (written > 0) {
             transferred = Math.max(transferred, requestedPosition + written);
             transferredObserver.accept(written);

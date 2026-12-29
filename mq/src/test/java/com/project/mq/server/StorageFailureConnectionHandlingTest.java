@@ -51,6 +51,30 @@ class StorageFailureConnectionHandlingTest {
     Path tempDir;
 
     @Test
+    void failedDeclarationReleasesNewWriterLockAndCanBeRetried() throws Exception {
+        try (var store = new LogStore(tempDir, LogConfig.defaults())) {
+            var broker = new AmqpBroker(properties(), store);
+            var directory = Files.createDirectory(store.queueDirectory("retry"));
+            var blocked = Files.createDirectory(directory.resolve("queue.meta.tmp"));
+            var declare = new QueueDeclare(1, 0, "retry", false, true, false, false, false, Map.of());
+            var channel = openConnection(properties(), broker);
+            try {
+                channel.writeInbound(AmqpCommandCodec.encode(declare));
+                expectClose(channel, 541, "INTERNAL-ERROR");
+                completeClose(channel);
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+            Files.delete(blocked);
+            try (var independent = new QueueLog(directory, LogConfig.defaults())) {
+                assertEquals(0, independent.nextSequence());
+            }
+            var other = broker.openChannel(20, 1, new NoopSink());
+            assertEquals("retry", broker.declare(other, declare).queue());
+        }
+    }
+
+    @Test
     void durableQueueOpenIoFailureReturnsInternalErrorInsteadOfSilentEof() throws Exception {
         Path root = tempDir.resolve("cannot-open");
         try (LogStore store = new LogStore(root, LogConfig.defaults())) {

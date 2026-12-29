@@ -33,6 +33,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ClientFanoutTest {
 
     @Test
+    void closeAttemptsEveryQueueEvenWhenAdminReusesTheSameFailure() {
+        FakeAdmin admin = new FakeAdmin();
+        var manager = new SubscriberQueueManager(admin, "retry");
+        for (String id : List.of("a", "b", "c")) manager.register(id);
+        admin.deleteFailure = new AmqpException("disconnected");
+        assertEquals(admin.deleteFailure, assertThrows(AmqpException.class, manager::close));
+        assertEquals(3, admin.deleted.size());
+        admin.deleteFailure = null;
+        manager.close();
+        assertTrue(admin.declared.isEmpty());
+    }
+
+    @Test
     void registerValidatesIdentifiersAndPublishesAnImmutableOrderedSnapshot() {
         FakeAdmin admin = new FakeAdmin();
         SubscriberQueueManager manager = new SubscriberQueueManager(admin, "group_1");
@@ -242,6 +255,7 @@ class ClientFanoutTest {
         CountDownLatch declareEntered;
         CountDownLatch releaseDeclare;
         boolean deleteResult = true;
+        RuntimeException deleteFailure;
 
         @Override
         public String declareQueue(Queue queue) {
@@ -268,6 +282,7 @@ class ClientFanoutTest {
         @Override
         public boolean deleteQueue(String queueName) {
             deleted.add(queueName);
+            if (deleteFailure != null) throw deleteFailure;
             if (!deleteResult) {
                 return false;
             }

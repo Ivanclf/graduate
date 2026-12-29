@@ -60,6 +60,13 @@ class AmqpParserTests(unittest.TestCase):
 
 
 class KafkaParserTests(unittest.TestCase):
+    def test_rejects_impossible_latency_summary(self) -> None:
+        for invalid in (KAFKA_OK.replace("5 ms 95th", "3 ms 95th"),
+                        KAFKA_OK.replace("257.00 ms max", "12.00 ms max"),
+                        KAFKA_OK.replace("4.09 ms avg", "300.00 ms avg")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "latency"):
+                recompute.parse_kafka_log(invalid)
+
     def test_parses_wrapped_summary_and_official_metrics(self) -> None:
         parsed = recompute.parse_kafka_log(KAFKA_OK)
         self.assertEqual(parsed["records"], 2000)
@@ -78,8 +85,34 @@ class KafkaParserTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "records sent"):
             recompute.parse_kafka_log("producer-metrics:records-per-request-avg:{} : 1.0\n")
 
+    def test_windows_metric_lines_are_recognized_and_duplicates_are_rejected(self) -> None:
+        parsed = recompute.parse_kafka_log(KAFKA_OK.replace("\n", "\r\n"))
+        self.assertEqual(parsed["metrics"]["records-per-request-avg"], 1.0)
+        with self.assertRaises(ValueError):
+            recompute.parse_kafka_log(KAFKA_OK + KAFKA_OK.splitlines()[2] + "\n")
+
 
 class ProbeAndSummaryTests(unittest.TestCase):
+    def test_matches_probe_to_system_and_requires_both_kafka_offsets(self) -> None:
+        status = "status=ready expected=4 observed=4 attempts=1 elapsed_probe_ms=5"
+        kafka = "PROBE_KIND=kafka\r\n" + status
+        amqp = "PROBE_KIND=amqp\n" + status
+        self.assertEqual(recompute.parse_probe_log(kafka + " beginning=0 end=4", "kafka")["observed"], 4)
+        for text in (amqp, kafka, status, "PROBE_KIND=kafka\n" + kafka + " beginning=0 end=4"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                recompute.parse_probe_log(text, "kafka")
+        with self.assertRaises(ValueError):
+            recompute.parse_probe_log(amqp + " beginning=0 end=4", "amqp")
+
+    def test_rejects_mixed_or_inconsistent_probe_records(self) -> None:
+        valid = "status=ready expected=4 observed=4 attempts=1 elapsed_probe_ms=5"
+        for text in (valid + "\nstatus=ready", valid + " observed=4",
+                     valid.replace("observed=4", "observed=3"),
+                     valid.replace("attempts=1", "attempts=0"),
+                     valid + " beginning=1 end=4"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                recompute.parse_probe_log(text)
+
     def test_probe_requires_ready_and_exact_observed_count(self) -> None:
         parsed = recompute.parse_probe_log(
             "PROBE_KIND=amqp\nPROBE_STARTED=1\nstatus=ready expected=6000 observed=6000 "

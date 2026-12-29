@@ -167,11 +167,18 @@ public final class LogStore implements AutoCloseable {
         synchronized (measurementLock) {
             epoch = failureEpoch.get();
         }
+        // A removed directory no longer appears in the enumeration. Recheck such
+        // entries through Usage.scan so concurrent writers keep their revision guard.
+        var unseen = new java.util.HashSet<>(usage.keySet());
         try (var directories = Files.newDirectoryStream(root)) {
             for (Path directory : directories) {
                 if (QUEUE_DIRECTORY.matcher(directory.getFileName().toString()).matches()) {
+                    unseen.remove(directory);
                     metadata += usage(directory).scan(directory);
                 }
+            }
+            for (Path directory : unseen) {
+                metadata += usage(directory).scan(directory);
             }
             metadataBytes = metadata;
             // A mutation failure that happened while this inventory was scanning may
@@ -249,6 +256,27 @@ public final class LogStore implements AutoCloseable {
         }
     }
 
+    /** Open and register as one store operation. A failed declaration may only
+     * close a writer that it acquired itself. */
+    public synchronized QueueLog openDurableQueue(QueueDefinition definition) throws IOException {
+        String name = definition.name();
+        QueueLog previous = queues.get(name);
+        QueueLog opened = openQueue(name);
+        try {
+            registerDurableQueue(definition);
+            return opened;
+        } catch (IOException | RuntimeException failure) {
+            if (opened != previous && queues.remove(name, opened)) {
+                try {
+                    opened.close();
+                } catch (IOException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            throw failure;
+        }
+    }
+
     /**
      * Persists a recovered durable queue's declaration. The queue generation's metadata
      * is written through a forced temporary file and atomic rename before the declaration
@@ -280,6 +308,9 @@ public final class LogStore implements AutoCloseable {
                         + directory + "; refusing to adopt legacy data under a new declaration");
             }
             QueueMetadataFile.write(directory, definition);
+        } else {
+            // A previous attempt may have installed the metadata but failed to sync it.
+            AckCheckpointFile.forceDirectory(directory);
         }
         Files.deleteIfExists(QueueMetadataFile.temporaryPath(directory));
         AckCheckpointFile.forceDirectory(root);
@@ -632,21 +663,21 @@ public final class LogStore implements AutoCloseable {
             return;
         }
         closed = true;
-        IOException first = null;
+        Exception first = null;
         for (QueueLog log : queues.values()) {
             try {
                 log.close();
-            } catch (IOException failure) {
+            } catch (IOException | RuntimeException failure) {
                 if (first == null) {
                     first = failure;
-                } else {
+                } else if (first != failure) {
                     first.addSuppressed(failure);
                 }
             }
         }
-        if (first != null) {
-            throw first;
-        }
+        queues.clear();
+        if (first instanceof IOException failure) throw failure;
+        if (first instanceof RuntimeException failure) throw failure;
     }
 
     private void ensureOpen() {

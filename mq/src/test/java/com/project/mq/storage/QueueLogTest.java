@@ -29,6 +29,49 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class QueueLogTest {
+    @Test
+    void verifiesAndRebuildsIndexesAcrossBufferBoundaries() throws Exception {
+        var config = new LogConfig(1 << 20, 1);
+        var item = message(1, header(0, null, 2), List.of());
+        try (var log = new QueueLog(tempDir, config)) {
+            for (int i = 0; i < 517; i++) log.append(item);
+        }
+        Path index;
+        try (var files = Files.list(tempDir)) {
+            index = files.filter(path -> path.toString().endsWith(".index")).findFirst().orElseThrow();
+        }
+        byte[] expected = Files.readAllBytes(index);
+        byte[] wrong = expected.clone();
+        wrong[wrong.length - 1] ^= 1;
+        Files.write(index, wrong);
+        try (var rebuilt = new QueueLog(tempDir, config)) {
+            assertEquals(1, rebuilt.recoveryReport().indexesRebuilt());
+            assertArrayEquals(expected, Files.readAllBytes(index));
+        }
+        try (var loaded = new QueueLog(tempDir, config)) {
+            assertEquals(1, loaded.recoveryReport().indexesLoaded());
+            assertEquals(item, loaded.read(516).orElseThrow().content());
+        }
+    }
+
+    @Test
+    void sealedSegmentWithValidChecksumButMissingBodyFailsBeforeRecoveryMutatesFiles() throws Exception {
+        var config = new LogConfig(1, 1);
+        var item = message(1, header(2, null, 2), List.of(bytes("ok")));
+        Path sealed;
+        try (var log = new QueueLog(tempDir, config)) {
+            log.append(item);
+            sealed = onlyLog(tempDir);
+            log.append(item);
+        }
+        byte[] incomplete = batch(1, wire(item.headerFrame()));
+        Files.write(sealed, incomplete);
+        assertThrows(CorruptedLogException.class, () -> {
+            try (var ignored = new QueueLog(tempDir, config)) { }
+        });
+        assertArrayEquals(incomplete, Files.readAllBytes(sealed));
+    }
+
 
     @Test
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "mq.probe", matches = "true")

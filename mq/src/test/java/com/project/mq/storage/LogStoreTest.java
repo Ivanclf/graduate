@@ -18,6 +18,35 @@ class LogStoreTest {
     Path tempDir;
 
     @Test
+    void conflictingDeclarationPreservesExistingWriter() throws Exception {
+        try (var store = new LogStore(tempDir, LogConfig.defaults())) {
+            var original = store.openDurableQueue(new QueueDefinition("q", false, false, java.util.Map.of()));
+            org.junit.jupiter.api.Assertions.assertThrows(CorruptedLogException.class,
+                    () -> store.openDurableQueue(new QueueDefinition("q", true, false, java.util.Map.of())));
+            assertSame(original, store.openQueue("q"));
+            assertTrue(original.isOpen());
+        }
+    }
+
+    @Test
+    void inventoryDropsUsageForVanishedDirectoriesAndCountsTheirReplacementOnce() throws Exception {
+        try (var store = new LogStore(tempDir, LogConfig.defaults())) {
+            Path directory = Files.createDirectory(store.queueDirectory("moved"));
+            Files.write(directory.resolve("00000000000000000000.log"), new byte[123]);
+            store.reconcile();
+            assertEquals(123, store.retainedLogBytes());
+            Files.move(directory, tempDir.resolve("retired"));
+            store.reconcile();
+            assertEquals(0, store.retainedLogBytes());
+            Files.createDirectory(directory);
+            Files.write(directory.resolve("00000000000000000000.log"), new byte[64]);
+            store.reconcile();
+            store.reconcile();
+            assertEquals(64, store.retainedLogBytes());
+        }
+    }
+
+    @Test
     void queueNamesMapToStableIsolatedDirectoriesWithoutPathTraversal() throws Exception {
         Path root = tempDir.resolve("store");
         try (LogStore store = new LogStore(root, LogConfig.defaults())) {

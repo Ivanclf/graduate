@@ -50,8 +50,8 @@ final class CommandAdmission {
     private final long localControlBytes;
     private final long globalControlBytes;
 
-    private final AtomicInteger count = new AtomicInteger();
-    private final AtomicLong bytes = new AtomicLong();
+    private volatile int count;
+    private volatile long bytes;
     private final Set<Guard> pausedGuards = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean globalWakePending = new AtomicBoolean();
 
@@ -131,9 +131,29 @@ final class CommandAdmission {
      * would schedule O(paused connections) tasks per released frame (a large message has
      * thousands of frames).
      */
+    // Multiple network event loops compete for the same final slot. Check and
+    // charge both dimensions together, without holding this lock across Netty calls.
+    private synchronized boolean reserveGlobal(boolean control, long size) {
+        if (count >= (control ? globalControlFrames : globalDataHighFrames)
+                || size > (control ? globalControlBytes : globalDataHighBytes) - bytes) {
+            return false;
+        }
+        count++;
+        bytes += size;
+        if (count > globalDataLowFrames || bytes > globalDataLowBytes) {
+            globalWakePending.set(true);
+        }
+        return true;
+    }
+
+    private synchronized void releaseGlobal(long size) {
+        bytes -= size;
+        count--;
+    }
+
     private void signalRelease(Guard releaser, boolean localLow) {
         if (pausedGuards.isEmpty()) return;
-        boolean globalLow = count.get() <= globalDataLowFrames && bytes.get() <= globalDataLowBytes;
+        boolean globalLow = count <= globalDataLowFrames && bytes <= globalDataLowBytes;
         if (releaser.paused && localLow && globalLow) {
             releaser.scheduleRecheck();
         }
@@ -141,7 +161,7 @@ final class CommandAdmission {
             // A concurrent forward can raise usage between the low-watermark read and the
             // CAS above. If that happened, restore the pending flag so the next return to
             // the low watermark broadcasts again instead of losing the wake-up.
-            if (count.get() > globalDataLowFrames || bytes.get() > globalDataLowBytes) {
+            if (count > globalDataLowFrames || bytes > globalDataLowBytes) {
                 globalWakePending.set(true);
             }
             for (Guard guard : pausedGuards) {
@@ -150,7 +170,19 @@ final class CommandAdmission {
         }
     }
 
-    record Request(Object message, Runnable release) {
+    // Each admission owns a distinct quota reservation. Identity also keeps the
+    // in-flight set from hashing the entire frame on both insertion and release.
+    static final class Request {
+        private final Object message;
+        private final Runnable release;
+
+        Request(Object message, Runnable release) {
+            this.message = message;
+            this.release = release;
+        }
+
+        Object message() { return message; }
+        Runnable release() { return release; }
     }
 
     private record Pending(Object message, long size, boolean control) {
@@ -218,21 +250,21 @@ final class CommandAdmission {
                     requestPause(true);
                     return;
                 }
-                if (!deferredControl.isEmpty() || !canForward(true, size)) {
+                if (!deferredControl.isEmpty() || !tryReserve(true, size)) {
                     deferredControl.addLast(new Pending(message, size, true));
                     requestPause(true);
                 } else {
-                    forward(message, size, true);
+                    forwardReserved(message, size);
                     if (atOrAboveHigh()) requestPause(true);
                 }
                 return;
             }
-            if (!deferred.isEmpty() || !deferredControl.isEmpty() || !canForward(false, size)) {
+            if (!deferred.isEmpty() || !deferredControl.isEmpty() || !tryReserve(false, size)) {
                 deferData(new Pending(message, size, control));
                 requestPause(true);
                 return;
             }
-            forward(message, size, control);
+            forwardReserved(message, size);
             if (atOrAboveHigh()) requestPause(true);
         }
 
@@ -306,34 +338,17 @@ final class CommandAdmission {
             return message instanceof AmqpFrame frame ? frame.channel() : 0;
         }
 
-        private boolean canForward(boolean control, long size) {
-            int local = localCount.get();
-            long localByteCount = localBytes.get();
-            int global = count.get();
-            long globalByteCount = bytes.get();
-            if (control) {
-                return (long) local + 1 <= localControlFrames
-                        && localByteCount + size <= localControlBytes
-                        && (long) global + 1 <= globalControlFrames
-                        && globalByteCount + size <= globalControlBytes;
-            }
-            return (long) local + 1 <= localDataHighFrames
-                    && localByteCount + size <= localDataHighBytes
-                    && (long) global + 1 <= globalDataHighFrames
-                    && globalByteCount + size <= globalDataHighBytes;
-        }
-
-        private void forward(Object message, long size, boolean control) {
+        private boolean tryReserve(boolean control, long size) {
+            // Only this guard's event loop increments its local usage.
+            if (localCount.get() >= (control ? localControlFrames : localDataHighFrames)
+                    || size > (control ? localControlBytes : localDataHighBytes) - localBytes.get()
+                    || !reserveGlobal(control, size)) return false;
             localCount.incrementAndGet();
             localBytes.addAndGet(size);
-            int globalCount = count.incrementAndGet();
-            long globalBytes = bytes.addAndGet(size);
-            if (globalCount > globalDataLowFrames || globalBytes > globalDataLowBytes) {
-                // Record that a future return to the low watermark must broadcast a wake.
-                // Setting this only when a guard pauses misses traffic that pushes global
-                // usage into the (low, high) dead band while already-paused guards wait.
-                globalWakePending.set(true);
-            }
+            return true;
+        }
+
+        private void forwardReserved(Object message, long size) {
             AtomicBoolean released = new AtomicBoolean();
             Request[] holder = new Request[1];
             Runnable release = () -> {
@@ -342,8 +357,7 @@ final class CommandAdmission {
                 }
                 localBytes.addAndGet(-size);
                 localCount.decrementAndGet();
-                bytes.addAndGet(-size);
-                count.decrementAndGet();
+                releaseGlobal(size);
                 Request request = holder[0];
                 if (request != null) inFlight.remove(request);
                 signalRelease(this, localCount.get() <= localDataLowFrames
@@ -364,15 +378,15 @@ final class CommandAdmission {
         private boolean atOrAboveHigh() {
             return localCount.get() >= localDataHighFrames
                     || localBytes.get() >= localDataHighBytes
-                    || count.get() >= globalDataHighFrames
-                    || bytes.get() >= globalDataHighBytes;
+                    || count >= globalDataHighFrames
+                    || bytes >= globalDataHighBytes;
         }
 
         private boolean atOrBelowLow() {
             return localCount.get() <= localDataLowFrames
                     && localBytes.get() <= localDataLowBytes
-                    && count.get() <= globalDataLowFrames
-                    && bytes.get() <= globalDataLowBytes;
+                    && count <= globalDataLowFrames
+                    && bytes <= globalDataLowBytes;
         }
 
         private void requestPause(boolean pause) {
@@ -417,16 +431,16 @@ final class CommandAdmission {
         private void drainDeferred() {
             while (!deferredControl.isEmpty()) {
                 Pending next = deferredControl.peekFirst();
-                if (!canForward(true, next.size())) break;
+                if (!tryReserve(true, next.size())) return;
                 deferredControl.removeFirst();
-                forward(next.message(), next.size(), true);
+                forwardReserved(next.message(), next.size());
             }
             while (!deferred.isEmpty()) {
                 Pending next = deferred.peekFirst();
-                if (!canForward(next.control(), next.size())) break;
+                if (!tryReserve(next.control(), next.size())) break;
                 deferred.removeFirst();
                 forgetDeferredContent(next);
-                forward(next.message(), next.size(), next.control());
+                forwardReserved(next.message(), next.size());
             }
         }
     }

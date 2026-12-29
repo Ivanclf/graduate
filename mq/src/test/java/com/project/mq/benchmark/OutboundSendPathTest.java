@@ -28,6 +28,40 @@ class OutboundSendPathTest {
     Path tempDir;
 
     @Test
+    void planningVisitsSourceSlicesLinearlyAndHandlesLargeLogicalOffsets() {
+        int payload = AmqpConstants.FRAME_MIN_SIZE - AmqpConstants.FRAME_OVERHEAD;
+        var slices = new java.util.AbstractList<FileBackedMessage.PayloadSlice>() {
+            int visits;
+            @Override public int size() { return 128; }
+            @Override public FileBackedMessage.PayloadSlice get(int index) {
+                visits++;
+                return new FileBackedMessage.PayloadSlice((long) index * (payload + 8), payload);
+            }
+        };
+        assertEquals(128, FileBackedMessage.planBodyFrames(slices, payload * slices.size(),
+                AmqpConstants.FRAME_MIN_SIZE).size());
+        assertTrue(slices.visits <= 2 * slices.size());
+        var huge = new FileBackedMessage.PayloadSlice(0, Integer.MAX_VALUE);
+        var plans = FileBackedMessage.planBodyFrames(List.of(huge), Integer.MAX_VALUE, 1_500_000_000);
+        assertEquals(2, plans.size());
+        assertEquals(huge.length(), plans.stream().mapToLong(p -> p.payloadLength()).sum());
+    }
+
+    @Test
+    void truncatedRegionReportsFailureInsteadOfReturningZeroForever() throws Exception {
+        Path path = Files.write(tempDir.resolve("short.bin"), new byte[3]);
+        try (var file = FileChannel.open(path, StandardOpenOption.READ)) {
+            var region = new SharedFileRegion(file, 3, 4);
+            try {
+                assertThrows(java.io.IOException.class, () ->
+                        region.transferTo(Channels.newChannel(new ByteArrayOutputStream()), 0));
+            } finally {
+                region.release();
+            }
+        }
+    }
+
+    @Test
     void spooledPayloadIsRepresentedByFileSlicesAndSurvivesSplitAndMergePlans() throws Exception {
         int bodyBytes = 100_003;
         FileBackedMessage message = FileBackedMessage.write(
